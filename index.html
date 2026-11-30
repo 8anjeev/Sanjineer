@@ -8457,7 +8457,7 @@ document.addEventListener('DOMContentLoaded', function() {
         <div id="exp-print-panel" class="mob-panel" style="display:contents">
           <p class="mob-panel-title">🖨️ Print Expense Ledger</p>
           <select id="exp-month-filter" class="flex-1 min-w-0 border border-gray-200 rounded-lg bg-white focus:outline-none focus:border-indigo-400" style="font-size:11px;padding:4px 8px" onchange="viewExpenses()">
-            <option value="">Select Month</option>
+            <option value="">All Expenses</option>
           </select>
           <button onclick="printExpenses(); if (typeof mobClosePanels==='function') mobClosePanels();" class="g-tor-emerald500-teal500 text-white rounded-lg font-semibold active:scale-95 flex-shrink-0" style="font-size:11px;padding:0 12px">🖨️ Print</button>
         </div>
@@ -14684,7 +14684,7 @@ function viewExpenses(){
     allRecords.forEach(function(r){ if(r.date) monthSet[r.date.substring(0,7)]=1; });
     var mKeys=Object.keys(monthSet).sort().reverse();
     var prev=sel.value;
-    sel.innerHTML='<option value="">Select Month</option>'+mKeys.map(function(mk){
+    sel.innerHTML='<option value="">All Expenses</option>'+mKeys.map(function(mk){
       return '<option value="'+mk+'"'+(mk===prev?' selected':'')+'>'+mlabel(new Date(mk+'-01'))+'</option>';
     }).join('');
     if(prev&&!monthSet[prev]) sel.value='';
@@ -14718,28 +14718,42 @@ try{
   AD=ld();
   var prof = lmergedProf();
   var sel=document.getElementById('exp-month-filter');
+  // "" (the default "All Expenses" option) = print everything; a YYYY-MM
+  // value = print only that month.
   var selMonth=sel?sel.value:'';
   var allRecords=AD.filter(function(d){ return d.type==='material' && !d.from_materials_tab && d.exp_type !== 'material'; }).sort(function(a,b){ return (a.date||'').localeCompare(b.date||''); });
+  if(!allRecords.length){ toast('No expenses to print','err'); return; }
+
+  // Records before the chosen month only feed the opening balance, so a
+  // single-month ledger still shows a true running balance.
+  var priorRecords = selMonth ? allRecords.filter(function(r){ return (r.date||'').substring(0,7) < selMonth; }) : [];
+  var periodRecords = selMonth ? allRecords.filter(function(r){ return (r.date||'').startsWith(selMonth); }) : allRecords;
+  if(!periodRecords.length){ toast('No expenses for '+mlabel(new Date(selMonth+'-01')),'err'); return; }
 
   var monthLabel=selMonth ? mlabel(new Date(selMonth+'-01')) : (function(){
     var mk={};allRecords.forEach(function(r){ if(r.date) mk[r.date.substring(0,7)]=1; });
     var ks=Object.keys(mk).sort();
-    return ks.length===1?mlabel(new Date(ks[0]+'-01')):(mlabel(new Date(ks[0]+'-01'))+' – '+mlabel(new Date(ks[ks.length-1]+'-01')));
+    if(!ks.length) return 'All Expenses';
+    return 'All Expenses ('+(ks.length===1?mlabel(new Date(ks[0]+'-01')):(mlabel(new Date(ks[0]+'-01'))+' – '+mlabel(new Date(ks[ks.length-1]+'-01'))))+')';
   })();
 
-  var totalPetty=0, totalMat=0;
+var totalPetty=0, totalMat=0;
   var runBal=0;
   // First pass to get opening balance
-  var pIn=allRecords.filter(function(r){ return r.is_petty_cash; }).reduce(function(s,r){ return s+(parseFloat(r.cost)||0); },0);
-  runBal=pIn; // start with full cash-in then subtract materials as we go
+  var openPetty=priorRecords.filter(function(r){ return r.is_petty_cash; }).reduce(function(s,r){ return s+(parseFloat(r.cost)||0); },0);
+  var openMat=priorRecords.filter(function(r){ return !r.is_petty_cash; }).reduce(function(s,r){ return s+(parseFloat(r.cost)||0); },0);
+  var openBal=openPetty-openMat;
+  runBal=openBal;
 
-  // Build rows chronologically, computing live balance
-  var pettySoFar=0, matSoFar=0;
-  var rows=allRecords.map(function(r){
+  // Build rows chronologically, computing live balance (starts from the
+  // opening balance when a single month is selected; 0 for "All").
+  var pettySoFar=openPetty, matSoFar=openMat;
+  var periodPetty=0, periodMat=0;
+  var rows=periodRecords.map(function(r){
     var amt=parseFloat(r.cost)||0;
-    if(r.is_petty_cash){ pettySoFar+=amt; runBal=pettySoFar-matSoFar; }
-    else { matSoFar+=amt; runBal=pettySoFar-matSoFar; }
-    totalPetty=pettySoFar; totalMat=matSoFar;
+    if(r.is_petty_cash){ pettySoFar+=amt; periodPetty+=amt; runBal=pettySoFar-matSoFar; }
+    else { matSoFar+=amt; periodMat+=amt; runBal=pettySoFar-matSoFar; }
+    totalPetty=periodPetty; totalMat=periodMat;
     var balColor=runBal>=0?'#059669':'#dc2626';
     return '<tr>'
       +'<td style="padding:5px 8px;font-weight:600;color:#374151;white-space:nowrap">'+fd(r.date||'')+'</td>'
@@ -14784,14 +14798,14 @@ try{
     +'<th style="text-align:right">Amount</th>'
     +'<th style="text-align:right">Live Balance</th>'
     +'</tr></thead>'
-    +'<tbody>'+rows+'</tbody>'
+    +'<tbody>'+(selMonth && priorRecords.length ? '<tr style="background:#fefce8"><td style="padding:5px 8px;font-weight:700;color:#92400e" colspan="5">Opening Balance (before '+monthLabel+')</td><td style="padding:5px 8px;text-align:right;font-weight:900;color:'+(openBal>=0?'#059669':'#dc2626')+'">'+fc(openBal)+'</td></tr>' : '')+rows+'</tbody>'
     +'<tfoot><tr style="background:#f0fdf4">'
     +'<td style="padding:6px 8px;font-weight:900;color:#1e1b4b">TOTAL</td>'
     +'<td style="padding:6px 8px;font-weight:900;color:#0e7490">'+fc(totalPetty)+'</td>'
     +'<td style="padding:6px 8px;color:#6b7280">—</td>'
     +'<td style="padding:6px 8px;color:#6b7280;text-align:center">—</td>'
     +'<td style="padding:6px 8px;text-align:right;font-weight:900;color:#dc2626">'+fc(totalMat)+'</td>'
-    +'<td style="padding:6px 8px;text-align:right;font-weight:900;color:'+(totalPetty-totalMat>=0?'#059669':'#dc2626')+'">'+fc(totalPetty-totalMat)+'</td>'
+    +'<td style="padding:6px 8px;text-align:right;font-weight:900;color:'+(runBal>=0?'#059669':'#dc2626')+'">'+fc(runBal)+'</td>'
     +'</tr></tfoot>'
     +'</table>'
     +_pdfFooter()+'</div></body></html>';
