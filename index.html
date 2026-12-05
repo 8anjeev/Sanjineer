@@ -2217,6 +2217,52 @@ self.addEventListener('fetch', function(e) {
   var GRACE_DAYS = 3;
   var ONE_DAY_MS = 24*60*60*1000;
 
+  // Server-side locked project (subscriptions.locked_project_id). Owners
+  // call set_locked_project (records our pin if none yet, returns the
+  // server's effective project, or null if the plan is actually valid);
+  // members call get_subscription_lock (read-only). Local ids <-> cloud ids
+  // go through sanj_sb_project_map. Offline/error = keep the local lock.
+  function _syncServerProjectLock(companyId) {
+    if (typeof _sb === 'undefined' || !_sb || !companyId) return;
+    if (window._subLockSyncing === companyId) return;
+    window._subLockSyncing = companyId;
+    var map = {};
+    try { map = JSON.parse(localStorage.getItem('sanj_sb_project_map') || '{}'); } catch(e) {}
+    function toCloud(localId) { var m = map[localId]; return (m && m.projectId) || null; }
+    function toLocal(cloudId) { for (var k in map) { if (map[k] && map[k].projectId === cloudId) return k; } return null; }
+    var cloudPin = window._SUB_LOCK_PROJECT_ID ? toCloud(window._SUB_LOCK_PROJECT_ID) : null;
+    var isOwner = (typeof _ownsAnyCompany === 'function') && _ownsAnyCompany();
+    var call = isOwner
+      ? _sb.rpc('set_locked_project', { p_company_id: companyId, p_project_id: cloudPin })
+      : _sb.rpc('get_subscription_lock', { p_company_id: companyId });
+    call.then(function(r) {
+      window._subLockSyncing = null;
+      if (!r || r.error) { console.warn('[sub lock] server sync failed, keeping local lock', r && r.error); return; }
+      var state, cloudId;
+      if (isOwner) { cloudId = r.data || null; state = cloudId ? 'locked' : 'valid'; }
+      else {
+        var row = Array.isArray(r.data) ? r.data[0] : r.data;
+        if (!row) return;
+        state = row.state; cloudId = row.locked_project_id || null;
+      }
+      if (state === 'valid') {
+        window._SUB_GRACE_EXPIRED = false;
+        window._SUB_LOCK_PROJECT_ID = null;
+        try { safeLS.removeItem('sanj_sub_grace_expired_' + companyId); } catch(e) {}
+        try { safeLS.removeItem('sanj_sub_lock_project_' + companyId); } catch(e) {}
+      } else {
+        var localId = cloudId ? toLocal(cloudId) : null;
+        if (localId && localId !== window._SUB_LOCK_PROJECT_ID) {
+          window._SUB_LOCK_PROJECT_ID = localId;
+          try { safeLS.setItem('sanj_sub_lock_project_' + companyId, localId); } catch(e) {}
+        }
+      }
+      if (typeof _recomputeEngineerReadOnly === 'function') _recomputeEngineerReadOnly();
+      if (typeof _enforceSubscriptionProjectLock === 'function') _enforceSubscriptionProjectLock();
+      if (typeof _renderProjectDropdown === 'function') { try { _renderProjectDropdown(); } catch(e) {} }
+    }).catch(function(e) { window._subLockSyncing = null; console.warn('[sub lock] server sync error', e); });
+  }
+
   function _evaluateSubscriptionExpiry(companyId, companyName, lastTier, endMs) {
     var now = Date.now();
     var msSinceExpiry = now - endMs; // negative = not expired yet
@@ -2250,6 +2296,10 @@ self.addEventListener('fetch', function(e) {
           try { safeLS.setItem('sanj_sub_lock_project_' + companyId, window._SUB_LOCK_PROJECT_ID); } catch(e) {}
         }
       }
+      // Server is the authority on WHICH project stays writable (RLS
+      // enforces it too). Tell it our pin (first pin wins) and adopt its
+      // answer; if it says the plan is actually valid, drop the lock.
+      try { _syncServerProjectLock(companyId); } catch(e) {}
       // If whatever's currently open isn't the locked project (stale tab,
       // a fresh device, etc.), steer them into the locked one directly —
       // see _renderProjectDropdown, which calls this on every render.
@@ -2669,6 +2719,20 @@ var supabase=function(e){function t(e,t){var r={};for(var s in e)Object.prototyp
       }
       var storedCompany = activeCompanyId || ((typeof WS_COMPANY_KEY !== 'undefined') ? safeLS.getItem(WS_COMPANY_KEY) : null);
       var company = rows.find(function(c){ return c.company_id === storedCompany; }) || rows[0];
+      // ROOT-CAUSE FIX (owner wrongly shown as "Member" and read-only when
+      // the open project belongs to ANY owned company other than the one
+      // remembered in WS_CROLE_COMPANY_KEY): ownership proof was stored for
+      // only ONE company, so an owner of several companies (e.g. Matrix
+      // Group + My Workspace) was demoted to 'viewer' by _applyPermState
+      // as soon as another owned company was active. get_my_companies()
+      // returns the real company-level role for EVERY company, so record
+      // ownership for each one the server says we own (this only ever
+      // adds proof for companies where memberships.role = 'owner').
+      try {
+        rows.forEach(function(rc){
+          if (rc && rc.company_id && rc.role_name === 'owner' && typeof _wsMarkOwnedCompany === 'function') _wsMarkOwnedCompany(rc.company_id);
+        });
+      } catch(e) {}
       window._wsCompanyId = company.company_id;
       if (typeof WS_COMPANY_KEY !== 'undefined') safeLS.setItem(WS_COMPANY_KEY, company.company_id);
       if (typeof WS_CNAME_KEY !== 'undefined') safeLS.setItem(WS_CNAME_KEY, company.company_name || '');
@@ -8615,6 +8679,44 @@ document.addEventListener('DOMContentLoaded', function() {
   <div id="srmc-list"></div>
 </div>
 
+<!-- ===== CUBE TEST MODAL (RMC cube register) ===== -->
+<div id="cube-modal" class="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 items-center justify-center p-4" style="display:none" onclick="if(event.target===this&&_modalGuardOk('cube-modal'))closeCubeModal()">
+  <div class="bg-white rounded-2xl p-3 w-full max-w-md shadow-2xl overflow-y-auto max-h-[90vh]">
+    <div class="flex items-center justify-between mb-1"><h3 class="font-bold text-gray-800 text-sm">🧪 Cube Tests</h3><button onclick="closeCubeModal()" class="text-gray-400 text-xl">✕</button></div>
+    <div id="cube-info" style="font-size:11px;color:#6b7280;margin-bottom:8px"></div>
+    <div class="space-y-3" oninput="_cubeModalRefresh()">
+      <div class="grid grid-cols-2 gap-3">
+        <div><label class="text-xs font-semibold text-gray-500 block mb-1">Casting Date *</label><input type="date" id="cube-cast" class="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm"></div>
+        <div><label class="text-xs font-semibold text-gray-500 block mb-1">Element <span class="font-normal text-gray-400">(opt)</span></label><input type="text" id="cube-element" placeholder="e.g. Slab L3" class="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm"></div>
+      </div>
+      <div style="border:1px solid #e5e7eb;border-radius:12px;padding:8px">
+        <div style="font-size:11.5px;font-weight:800;color:#374151;margin-bottom:6px">7-Day Test <span style="font-weight:600;color:#9ca3af">(indicative)</span></div>
+        <input type="date" id="cube-d7-date" class="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm mb-2">
+        <div class="grid grid-cols-3 gap-2">
+          <input type="number" step="0.1" inputmode="decimal" id="cube-d7-1" placeholder="Cube 1" class="px-2 py-2 border border-gray-200 rounded-xl text-sm">
+          <input type="number" step="0.1" inputmode="decimal" id="cube-d7-2" placeholder="Cube 2" class="px-2 py-2 border border-gray-200 rounded-xl text-sm">
+          <input type="number" step="0.1" inputmode="decimal" id="cube-d7-3" placeholder="Cube 3" class="px-2 py-2 border border-gray-200 rounded-xl text-sm">
+        </div>
+      </div>
+      <div style="border:1px solid #e5e7eb;border-radius:12px;padding:8px">
+        <div style="font-size:11.5px;font-weight:800;color:#374151;margin-bottom:6px">28-Day Test <span style="font-weight:600;color:#9ca3af">(pass / fail)</span></div>
+        <input type="date" id="cube-d28-date" class="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm mb-2">
+        <div class="grid grid-cols-3 gap-2">
+          <input type="number" step="0.1" inputmode="decimal" id="cube-d28-1" placeholder="Cube 1" class="px-2 py-2 border border-gray-200 rounded-xl text-sm">
+          <input type="number" step="0.1" inputmode="decimal" id="cube-d28-2" placeholder="Cube 2" class="px-2 py-2 border border-gray-200 rounded-xl text-sm">
+          <input type="number" step="0.1" inputmode="decimal" id="cube-d28-3" placeholder="Cube 3" class="px-2 py-2 border border-gray-200 rounded-xl text-sm">
+        </div>
+      </div>
+      <div id="cube-live"></div>
+      <div><label class="text-xs font-semibold text-gray-500 block mb-1">Notes <span class="font-normal text-gray-400">(opt)</span></label><input type="text" id="cube-notes" class="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm"></div>
+      <div style="display:flex;gap:8px">
+        <button onclick="saveCubeTest()" class="g-tor-amber500-orange500 text-white" style="flex:1;padding:10px;border-radius:12px;border:none;font-size:13px;font-weight:800;cursor:pointer">Save</button>
+        <button id="cube-del-btn" onclick="delCubeTest()" style="padding:10px 14px;border-radius:12px;border:none;background:#fef2f2;color:#dc2626;font-size:13px;font-weight:800;cursor:pointer;display:none">Delete</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- ===== SRMC MODAL (Steel / RMC purchase entry) ===== -->
 <div id="srmc-modal" class="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 items-center justify-center p-4" style="display:none" onclick="if(event.target===this&&_modalGuardOk('srmc-modal'))closeSrmcModal()">
   <div class="bg-white rounded-2xl p-3 w-full max-w-md shadow-2xl overflow-y-auto max-h-[90vh]">
@@ -8945,6 +9047,7 @@ document.addEventListener('DOMContentLoaded', function() {
         <p class="text-xs font-bold text-gray-700">🧾 Subcontractor Bill Tracker</p>
         <div style="display:flex;gap:6px">
           <button onclick="printContractorHikeReport()" class="bg-orange-100 text-orange-700 text-xs font-bold rounded-lg px-3 py-1">📈 Rate Hike Report</button>
+          <button onclick="openRaList()" class="bg-purple-100 text-purple-700 text-xs font-bold rounded-lg px-3 py-1">📐 RA Bills</button>
           <button onclick="toggleSubconBillPanel()" class="bg-indigo-100 text-indigo-600 text-xs font-bold rounded-lg px-3 py-1">+ Add Bill</button>
         </div>
       </div>
@@ -9430,6 +9533,10 @@ document.addEventListener('DOMContentLoaded', function() {
     <div class="bg-white rounded-2xl shadow-xl text-center py-3"><p id="pl-open-ct" class="text-2xl font-black text-rose-600">0</p><p class="text-[10px] font-bold text-gray-500 uppercase tracking-wide">Open</p></div>
     <div class="bg-white rounded-2xl shadow-xl text-center py-3"><p id="pl-prog-ct" class="text-2xl font-black text-amber-500">0</p><p class="text-[10px] font-bold text-gray-500 uppercase tracking-wide">In Progress</p></div>
     <div class="bg-white rounded-2xl shadow-xl text-center py-3"><p id="pl-res-ct" class="text-2xl font-black text-green-600">0</p><p class="text-[10px] font-bold text-gray-500 uppercase tracking-wide">Resolved</p></div>
+  </div>
+  <div class="dt-full" style="display:flex;gap:8px;margin-bottom:10px">
+    <button onclick="openSafetyQuality()" class="bg-indigo-100 text-indigo-700 text-xs font-bold rounded-xl px-3 py-2" style="flex:1">🦺 Safety &amp; Quality</button>
+    <button onclick="printPunchList()" class="bg-gray-100 text-gray-700 text-xs font-bold rounded-xl px-3 py-2" style="flex:1">🖨️ Punch List PDF</button>
   </div>
   <!-- Form -->
   <div class="dt-l bg-white rounded-2xl p-3 mb-3 shadow-xl">
@@ -15290,6 +15397,7 @@ var SRMID = null; // record __id currently open in the edit modal (null = new)
 
 function srmcSetCat(cat){
   _srmcActiveCat = cat;
+  _srmcCubeView = false;
   var steelBtn = document.getElementById('srmc-cat-steel'), rmcBtn = document.getElementById('srmc-cat-rmc');
   if (steelBtn) { steelBtn.style.background = (cat==='steel') ? 'linear-gradient(135deg,#4f46e5,#7c3aed)' : '#f3f4f6'; steelBtn.style.color = (cat==='steel') ? '#fff' : '#4b5563'; }
   if (rmcBtn) { rmcBtn.style.background = (cat==='rmc') ? 'linear-gradient(135deg,#4f46e5,#7c3aed)' : '#f3f4f6'; rmcBtn.style.color = (cat==='rmc') ? '#fff' : '#4b5563'; }
@@ -15597,7 +15705,255 @@ function delSteelRmc(id){
   });
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// CONCRETE CUBE TEST REGISTER (inside the RMC tab)
+// One register entry per RMC pour record (rmc_id = that record's __id),
+// stored in its own project-scoped cm_ key so it rides the generic cm_all
+// cloud sync automatically (no backend change). 7-day and 28-day tests,
+// 3 cubes each (N/mm2). FORMAL pass/fail is the 28-day test:
+//   PASS = average >= grade strength AND no cube more than 3 N/mm2 below it.
+// The 7-day result is indicative only (shown "On track" when the average is
+// at least 65% of the grade strength, otherwise "Low") — it never reads as
+// pass/fail, since a 7-day cube is not expected to reach the grade.
+// ══════════════════════════════════════════════════════════════════════════
+var CUBE = 'cm_cubetests';
+var _srmcCubeView = false;
+var _cubeToastDay = '';
+function lcube(){ try { return JSON.parse(safeLS.getItem(_pk(CUBE))||'[]'); } catch(e) { return []; } }
+function scube(x){ if (_blockIfReadOnlyData()) return false; safeLS.setItem(_pk(CUBE), JSON.stringify(x)); _scheduleCloudPush(); return true; }
+function _cubeGradeMpa(g){ var m = /M\s*(\d+(\.\d+)?)/i.exec(g||''); return m ? parseFloat(m[1]) : null; }
+function _cubeAddDays(d, n){
+  var t = new Date(d+'T00:00:00'); if (isNaN(t.getTime())) return '';
+  t.setDate(t.getDate()+n);
+  return t.getFullYear()+'-'+('0'+(t.getMonth()+1)).slice(-2)+'-'+('0'+t.getDate()).slice(-2);
+}
+function _cubeVals(t){
+  return ((t && t.c) || []).map(function(x){ return parseFloat(x); }).filter(function(x){ return !isNaN(x) && x>0; }).slice(0,3);
+}
+function _cubeTest(cube, key, grade){
+  var days = key==='d7' ? 7 : 28;
+  var t = (cube && cube[key]) || {};
+  var v = _cubeVals(t);
+  var due = (cube && cube.cast_date) ? _cubeAddDays(cube.cast_date, days) : '';
+  var g = _cubeGradeMpa(grade);
+  var o = { key:key, days:days, due:due, vals:v, avg:null, min:null, state:'upcoming', result:'', note:'' };
+  if (v.length >= 3) {
+    var sum = 0; v.forEach(function(x){ sum += x; });
+    o.avg = Math.round(sum/v.length*100)/100;
+    o.min = Math.min.apply(null, v);
+    o.state = 'done';
+    if (g != null) {
+      if (key === 'd28') {
+        var avgOk = o.avg >= g, minOk = o.min >= (g-3);
+        o.result = (avgOk && minOk) ? 'PASS' : 'FAIL';
+        if (!avgOk) o.note = 'Average below M'+g;
+        else if (!minOk) o.note = 'A cube is more than 3 N/mm² below M'+g;
+      } else {
+        o.result = (o.avg >= 0.65*g) ? 'ON TRACK' : 'LOW';
+        o.note = 'Indicative (65% of grade = '+(Math.round(0.65*g*10)/10)+')';
+      }
+    }
+  } else if (due) {
+    var today = ist();
+    o.state = (due < today) ? 'overdue' : (due === today ? 'due' : 'upcoming');
+    if (v.length) o.note = v.length+' of 3 cubes entered';
+  }
+  return o;
+}
+function _cubePending(){
+  var rmcs = lsrmc().filter(function(r){ return r.category==='rmc'; });
+  var byId = {}; rmcs.forEach(function(r){ byId[r.__id] = r; });
+  var out = [];
+  lcube().forEach(function(c){
+    var r = byId[c.rmc_id]; if (!r) return;
+    ['d7','d28'].forEach(function(k){
+      var t = _cubeTest(c, k, r.grade);
+      if (t.state==='overdue' || t.state==='due') out.push({cube:c, rmc:r, test:t});
+    });
+  });
+  return out;
+}
+function _cubeChip(t){
+  var bg='#f3f4f6', fg='#4b5563', txt='';
+  if (t.state==='done') {
+    var good = (t.result==='PASS' || t.result==='ON TRACK');
+    bg = good ? '#dcfce7' : '#fee2e2'; fg = good ? '#166534' : '#991b1b';
+    txt = t.days+'d · avg '+t.avg+' · '+(t.result||'recorded');
+  } else if (t.state==='overdue') { bg='#fee2e2'; fg='#991b1b'; txt = t.days+'d test overdue · was due '+(fd(t.due)||t.due); }
+  else if (t.state==='due') { bg='#fef3c7'; fg='#92400e'; txt = t.days+'d test due today'; }
+  else { txt = t.days+'d test due '+(fd(t.due)||t.due||'—'); }
+  return '<span style="display:inline-block;background:'+bg+';color:'+fg+';font-size:10.5px;font-weight:700;padding:3px 9px;border-radius:999px;margin:2px 4px 2px 0">'+esc(txt)+'</span>';
+}
+function openCubeRegister(){ _srmcCubeView = true; viewSteelRMC(); }
+function closeCubeRegister(){ _srmcCubeView = false; viewSteelRMC(); }
+
+function viewCubeRegister(){
+  var listDiv = document.getElementById('srmc-list'); if (!listDiv) return;
+  var rmcs = lsrmc().filter(function(r){ return r.category==='rmc'; });
+  rmcs.sort(function(a,b){ return (b.date||'') > (a.date||'') ? 1 : ((b.date||'')<(a.date||'')?-1:0); });
+  var cubes = lcube(), cubeById = {};
+  cubes.forEach(function(c){ cubeById[c.rmc_id] = c; });
+  var pend = _cubePending();
+  var head = '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">'
+    + '<button onclick="closeCubeRegister()" style="border:none;background:#eef2ff;color:#4f46e5;font-size:11.5px;font-weight:800;padding:7px 12px;border-radius:10px;cursor:pointer">← RMC Purchases</button>'
+    + '<div style="font-size:12px;font-weight:800;color:#1f2937">🧪 Cube Test Register'
+    + (pend.length ? (' <span style="background:#fee2e2;color:#991b1b;border-radius:999px;padding:2px 8px;font-size:10.5px">'+pend.length+' due/overdue</span>') : '')
+    + '</div></div>'
+    + '<div style="font-size:10.5px;color:#6b7280;margin-bottom:8px">28-day rule: average ≥ grade strength and no cube more than 3 N/mm² below it. 7-day result is indicative only.</div>';
+  if (!rmcs.length) { listDiv.innerHTML = head + '<div style="text-align:center;padding:30px 10px;color:#9ca3af;font-size:12.5px">No RMC pours recorded yet. Add an RMC purchase first.</div>'; return; }
+  listDiv.innerHTML = head + rmcs.map(function(r){
+    var c = cubeById[r.__id];
+    var body;
+    if (c) {
+      var t7 = _cubeTest(c,'d7',r.grade), t28 = _cubeTest(c,'d28',r.grade);
+      body = '<div style="margin-top:6px">'+_cubeChip(t7)+_cubeChip(t28)+'</div>'
+        + (t28.state==='done' && t28.note ? ('<div style="font-size:10.5px;color:#991b1b;margin-top:2px">'+esc(t28.note)+'</div>') : '')
+        + '<div style="font-size:10.5px;color:#6b7280;margin-top:2px">Cast '+esc(fd(c.cast_date)||c.cast_date||'—')+(c.element?(' · '+esc(c.element)):'')+'</div>';
+    } else {
+      body = '<div style="font-size:10.5px;color:#9ca3af;margin-top:4px">No cube test recorded for this pour</div>';
+    }
+    return '<div style="background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:12px 14px;margin-bottom:8px">'
+      + '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">'
+      + '<div style="font-size:12.5px;color:#1f2937;line-height:1.5"><b>'+esc(r.grade||'—')+'</b>'+(r.qty?(' · '+r.qty+' '+esc(r.unit||'')):'')+' · 📅 '+esc(fd(r.date)||r.date||'')
+      + '<br><span style="color:#6b7280;font-size:11px">'+(r.supplier?('🏢 '+esc(r.supplier)):'')+(r.vehicle_no?(' 🚚 '+esc(r.vehicle_no)):'')+(r.chalan_no?(' 📄 '+esc(r.chalan_no)):'')+'</span></div>'
+      + '<button onclick="openCubeModal(\''+r.__id+'\')" style="border:none;background:#eef2ff;color:#4f46e5;font-size:10.5px;font-weight:800;padding:6px 10px;border-radius:8px;cursor:pointer;flex-shrink:0">'+(c?'Edit tests':'+ Add tests')+'</button>'
+      + '</div>'+body+'</div>';
+  }).join('');
+}
+
+var CUBE_RMCID = null;
+function openCubeModal(rmcId){
+  var r = lsrmc().find(function(x){ return x.__id===rmcId; }); if (!r) return;
+  CUBE_RMCID = rmcId;
+  var c = lcube().find(function(x){ return x.rmc_id===rmcId; }) || {};
+  var g = function(id){ return document.getElementById(id); };
+  g('cube-info').textContent = (r.grade||'')+(r.qty?(' · '+r.qty+' '+(r.unit||'')):'')+' · '+(fd(r.date)||r.date||'')+(r.vehicle_no?(' · '+r.vehicle_no):'')+(r.chalan_no?(' · Chalan '+r.chalan_no):'');
+  g('cube-cast').value = c.cast_date || r.date || ist();
+  g('cube-element').value = c.element || '';
+  ['d7','d28'].forEach(function(k){
+    var t = c[k] || {}, cc = t.c || [];
+    g('cube-'+k+'-date').value = t.date || '';
+    for (var i=0;i<3;i++) g('cube-'+k+'-'+(i+1)).value = (cc[i]!=null && cc[i]!=='') ? cc[i] : '';
+  });
+  g('cube-notes').value = c.notes || '';
+  g('cube-del-btn').style.display = c.__id ? '' : 'none';
+  _cubeModalRefresh();
+  _armModalGuard('cube-modal');
+  g('cube-modal').classList.add('modal-show');
+}
+function closeCubeModal(){ document.getElementById('cube-modal').classList.remove('modal-show'); }
+function _cubeModalRefresh(){
+  var r = lsrmc().find(function(x){ return x.__id===CUBE_RMCID; }); if (!r) return;
+  var cast = document.getElementById('cube-cast').value;
+  var out = document.getElementById('cube-live'); if (!out) return;
+  var tmp = { cast_date: cast };
+  ['d7','d28'].forEach(function(k){
+    tmp[k] = { c:[1,2,3].map(function(i){ return document.getElementById('cube-'+k+'-'+i).value; }) };
+  });
+  out.innerHTML = _cubeChip(_cubeTest(tmp,'d7',r.grade)) + _cubeChip(_cubeTest(tmp,'d28',r.grade))
+    + '<div style="font-size:10.5px;color:#6b7280;margin-top:3px">Due: 7-day '+esc(fd(_cubeAddDays(cast,7))||'—')+' · 28-day '+esc(fd(_cubeAddDays(cast,28))||'—')+'</div>';
+}
+function saveCubeTest(){
+  var g = function(id){ return document.getElementById(id); };
+  var cast = g('cube-cast').value;
+  if (!cast) { toast('Enter the casting date','err'); return; }
+  var rec = { rmc_id: CUBE_RMCID, cast_date: cast, element: g('cube-element').value.trim(), notes: g('cube-notes').value.trim() };
+  var bad = false;
+  ['d7','d28'].forEach(function(k){
+    var cs = [1,2,3].map(function(i){
+      var raw = g('cube-'+k+'-'+i).value.trim();
+      if (raw!=='' && (isNaN(parseFloat(raw)) || parseFloat(raw)<=0)) bad = true;
+      return raw==='' ? '' : parseFloat(raw);
+    });
+    rec[k] = { date: g('cube-'+k+'-date').value, c: cs };
+  });
+  if (bad) { toast('Cube strengths must be positive numbers (N/mm²)','err'); return; }
+  var all = lcube();
+  var idx = all.findIndex(function(x){ return x.rmc_id===CUBE_RMCID; });
+  if (idx>-1) { rec.__id = all[idx].__id; rec.__ts = Date.now(); all[idx] = rec; }
+  else { var st = _newTxnStamp(); rec.__id = st.__id; rec.__ts = st.__ts; all.push(rec); }
+  if (!scube(all)) return;
+  closeCubeModal(); toast('Cube test saved','ok');
+  viewSteelRMC();
+}
+function delCubeTest(){
+  askDel('Delete this cube test record?', function(){
+    var all = lcube();
+    var idx = all.findIndex(function(x){ return x.rmc_id===CUBE_RMCID; });
+    if (idx===-1) return;
+    if (typeof _addTombstone === 'function') _addTombstone('cube__'+all[idx].__id, Date.now());
+    all.splice(idx,1);
+    if (!scube(all)) return;
+    closeCubeModal(); toast('Deleted','ok'); viewSteelRMC();
+  });
+}
+
+function printCubeRegister(){
+try{
+  var rmcs = lsrmc().filter(function(r){ return r.category==='rmc'; });
+  var cubes = lcube(), cubeById = {};
+  cubes.forEach(function(c){ cubeById[c.rmc_id] = c; });
+  var rows = rmcs.filter(function(r){ return cubeById[r.__id]; });
+  if (!rows.length) { toast('No cube tests recorded yet','err'); return; }
+  rows.sort(function(a,b){ return (cubeById[a.__id].cast_date||'').localeCompare(cubeById[b.__id].cast_date||''); });
+  var pass=0, fail=0, pend=0;
+  var cell = function(t, date){
+    if (!t.vals.length && t.state!=='done') {
+      return '<span style="color:#9ca3af">'+(t.state==='overdue'?'Overdue · ':'Due ')+esc(fd(t.due)||'—')+'</span>';
+    }
+    return (date?('<div style="color:#6b7280;font-size:9.5px">'+esc(fd(date)||date)+'</div>'):'')
+      + '<div>'+t.vals.map(function(v){ return esc(v); }).join(' / ')+'</div>'
+      + (t.avg!=null ? ('<div style="font-weight:800">Avg '+t.avg+'</div>') : '<div style="color:#9ca3af">incomplete</div>');
+  };
+  var body = rows.map(function(r){
+    var c = cubeById[r.__id];
+    var t7 = _cubeTest(c,'d7',r.grade), t28 = _cubeTest(c,'d28',r.grade);
+    var res = '—', col = '#6b7280';
+    if (t28.state==='done') {
+      res = t28.result; col = (res==='PASS') ? '#166534' : '#991b1b';
+      if (res==='PASS') pass++; else fail++;
+    } else { pend++; res = 'PENDING'; col = '#92400e'; }
+    return '<tr>'
+      +'<td style="padding:5px 8px;white-space:nowrap;font-weight:600;color:#374151">'+esc(fd(c.cast_date)||'—')+'</td>'
+      +'<td style="padding:5px 8px;font-weight:700;color:#1f2937">'+esc(r.grade||'—')+'</td>'
+      +'<td style="padding:5px 8px;color:#6b7280">'+esc(r.vehicle_no||'—')+(r.chalan_no?('<div style="font-size:9.5px">'+esc(r.chalan_no)+'</div>'):'')+'</td>'
+      +'<td style="padding:5px 8px;color:#6b7280">'+esc(c.element||'—')+'</td>'
+      +'<td style="padding:5px 8px;text-align:center">'+cell(t7, (c.d7||{}).date)+'</td>'
+      +'<td style="padding:5px 8px;text-align:center">'+cell(t28, (c.d28||{}).date)+'</td>'
+      +'<td style="padding:5px 8px;text-align:center;font-weight:900;color:'+col+'">'+res+(t28.state==='done'&&t28.note?('<div style="font-size:9px;font-weight:600">'+esc(t28.note)+'</div>'):'')+'</td>'
+      +'</tr>';
+  }).join('');
+  var prof = lmergedProf();
+  var curProj = (window.projects||[]).find(function(p){ return p.id===window.currentProjectId; }) || {};
+  var companyBlock = '<span style="display:block;font-size:16px;font-weight:900;color:white;line-height:1.15">'+esc(prof.company||'Sanjineer')+'</span>'
+    + (curProj.name ? '<span style="display:block;font-size:11.5px;font-weight:700;color:rgba(255,255,255,0.85);margin-top:3px">'+esc(curProj.name)+'</span>' : '')
+    + (curProj.address ? '<span style="display:block;font-size:9px;color:rgba(255,255,255,0.65);margin-top:2px">'+esc(curProj.address)+'</span>' : '');
+  var rightBlock = '<span style="display:block;font-size:13px;font-weight:800;color:white;line-height:1.3">Concrete Cube Test Register</span>'
+    + '<span style="display:block;font-size:10.5px;color:rgba(255,255,255,0.85);margin-top:3px">All Time</span>'
+    + '<span style="display:block;font-size:11px;font-weight:700;color:#ede9fe;margin-top:3px">Pass '+pass+' · Fail '+fail+' · Pending '+pend+'</span>';
+  var html='<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Concrete Cube Test Register</title><style>'+pcs()
+    +'table{width:100%;border-collapse:collapse;margin-bottom:12px}'
+    +'thead th{background:linear-gradient(135deg,#7c3aed,#a855f7);color:white;padding:6px 8px;font-size:10px;font-weight:700;text-align:left;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
+    +'td{border-bottom:1px solid #f3f4f6;font-size:10.5px;vertical-align:top}'
+    +'tbody tr:nth-child(even){background:#f9fafb}'
+    +'@media screen{.content{margin-top:126px}}'
+    +'</style></head><body>'
+    +'<div class="bar"><button class="bb" onclick="window.close()">&#8592; Back</button>'
+    +'<span style="flex:1;font-weight:700">Concrete Cube Test Register</span>'
+    +'<button class="bp" onclick="try{window.focus()}catch(e){};try{window.print()}catch(e){};setTimeout(function(){try{window.print()}catch(e){}},350)">&#128438; Print</button>'
+    +'<button class="bx" onclick="window.close()">&#x2715;</button></div>'
+    +'<div class="content">'
+    +_matPrintHeaderHTML(companyBlock, rightBlock)
+    +'<table><thead><tr><th>Cast Date</th><th>Grade</th><th>Vehicle / Chalan</th><th>Element</th>'
+    +'<th style="text-align:center">7-Day Cubes (N/mm²)</th><th style="text-align:center">28-Day Cubes (N/mm²)</th><th style="text-align:center">Result</th></tr></thead><tbody>'+body+'</tbody></table>'
+    +'<div style="font-size:9.5px;color:#6b7280;margin-bottom:10px">Result is from the 28-day test: PASS when the average of 3 cubes is at least the grade strength and no cube is more than 3 N/mm² below it. The 7-day test is indicative only.</div>'
+    +_pdfFooter()+'</div></body></html>';
+  opw(html);
+}catch(err){toast('Print error: '+err.message,'err');console.error('printCubeRegister',err);}
+}
+
 function viewSteelRMC(){
+  if (_srmcActiveCat==='rmc' && _srmcCubeView) { viewCubeRegister(); return; }
   var recs = lsrmc().filter(function(r){ return r.category===_srmcActiveCat; });
   recs.sort(function(a,b){ return (b.date||'') > (a.date||'') ? 1 : ((b.date||'')<(a.date||'')?-1:0); });
   var listDiv = document.getElementById('srmc-list');
@@ -15635,6 +15991,17 @@ function viewSteelRMC(){
         + (g.cost ? ('<div style="font-size:10px;color:#6b7280">'+fc(g.cost)+'</div>') : '')
         + '</div>';
     }).join('') + '</div>') : '';
+
+  // RMC only: cube-register entry strip + once-a-day reminder for due/overdue tests
+  var cubeById = {};
+  if (_srmcActiveCat==='rmc') {
+    lcube().forEach(function(c){ cubeById[c.rmc_id] = c; });
+    var _cp = _cubePending();
+    sumHtml += '<div onclick="openCubeRegister()" style="display:flex;justify-content:space-between;align-items:center;gap:8px;background:'+(_cp.length?'#fef2f2':'#f5f3ff')+';border:1px solid '+(_cp.length?'#fecaca':'#ddd6fe')+';border-radius:12px;padding:9px 12px;margin-bottom:10px;cursor:pointer">'
+      + '<div style="font-size:12px;font-weight:800;color:'+(_cp.length?'#991b1b':'#5b21b6')+'">🧪 Cube Test Register'+(_cp.length?(' · '+_cp.length+' test'+(_cp.length>1?'s':'')+' due / overdue'):'')+'</div>'
+      + '<div style="font-size:11px;font-weight:700;color:#4f46e5">Open →</div></div>';
+    if (_cp.length && _cubeToastDay !== ist()) { _cubeToastDay = ist(); toast('🧪 '+_cp.length+' cube test'+(_cp.length>1?'s':'')+' due or overdue','info'); }
+  }
 
   if (!recs.length) {
     listDiv.innerHTML = sumHtml + '<div style="text-align:center;padding:30px 10px;color:#9ca3af;font-size:12.5px">No '+(_srmcActiveCat==='steel'?'steel':'RMC')+' purchases recorded yet.</div>';
@@ -15678,6 +16045,10 @@ function viewSteelRMC(){
           + '<span style="color:#6b7280;font-size:11px">'+secondLine+'</span>'
           + (_srmcActiveCat!=='rmc' && r.supplier ? ('<br><span style="color:#6b7280;font-size:11px">🏢 '+esc(r.supplier)+'</span>') : '')
           + (r.notes ? ('<br><span style="color:#9ca3af;font-size:10.5px">'+esc(r.notes)+'</span>') : '')
+          + (_srmcActiveCat==='rmc' ? ('<div onclick="openCubeModal(\''+r.__id+'\')" style="margin-top:4px;cursor:pointer">'
+              + (cubeById[r.__id] ? (_cubeChip(_cubeTest(cubeById[r.__id],'d7',r.grade))+_cubeChip(_cubeTest(cubeById[r.__id],'d28',r.grade)))
+                                  : '<span style="display:inline-block;background:#eef2ff;color:#4f46e5;font-size:10.5px;font-weight:800;padding:3px 9px;border-radius:999px">🧪 + Add cube tests</span>')
+              + '</div>') : '')
         + '</div>'
         + '<div style="text-align:right;flex-shrink:0">'
           + (r.cost ? ('<div style="font-size:13px;font-weight:800;color:#059669">'+fc(r.cost)+'</div>') : '')
@@ -15934,6 +16305,7 @@ function _srmcChipsHtml(category, recs){
 // (see _srmcChipsHtml) before the line-by-line table.
 function printSteelRmc(){
 try{
+  if (_srmcActiveCat==='rmc' && _srmcCubeView) { printCubeRegister(); return; }
   var cat = _srmcActiveCat;
   var recs = lsrmc().filter(function(r){ return r.category===cat; });
   if (!recs.length) { toast('No '+(cat==='steel'?'steel':'RMC')+' purchases recorded yet','err'); return; }
@@ -19594,16 +19966,287 @@ function renderPunchList(){
       (p.category?'<span style="font-size:11px;background:#f3f4f6;color:#4b5563;padding:3px 10px;border-radius:99px;font-weight:700;display:inline-block;margin-bottom:5px">'+_esc(p.category)+'</span>':'')+
       '<div style="display:flex;flex-wrap:wrap;gap:8px;font-size:12px;color:#9ca3af">'+
       (p.location?'<span>📍 '+_esc(p.location)+'</span>':'')+(p.assigned?'<span>👤 '+_esc(p.assigned)+'</span>':'')+'<span>📅 '+fd(p.date)+'</span>'+
-      (p.due?'<span>⏰ Due: '+fd(p.due)+'</span>':'')+
+      (p.due?('<span'+(_plOverdue(p)?' style="color:#dc2626;font-weight:800"':'')+'>⏰ Due: '+fd(p.due)+(_plOverdue(p)?' · OVERDUE':'')+'</span>'):'')+
       '</div>'+
       ((p.photos&&p.photos.length)?('<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:8px">'+p.photos.map(function(ph){
         return '<div style="aspect-ratio:1;border-radius:8px;overflow:hidden;border:1px solid #e5e7eb"><img src="'+ph.src+'" onclick="qdprOpenImageViewer(this.src)" style="width:100%;height:100%;object-fit:cover;display:block;cursor:pointer"></div>';
       }).join('')+'</div>'):'')+
+      _plClosureHTML(p)+
       '</div>';
   }).join('');
 }
 
-function updatePunchStatus(id,status){var list=lpl(),p=list.find(function(x){return x.id===id;});if(p){p.status=status;p.__ts=Date.now();}spl(list);renderPunchList();toast('Updated','ok');}
+// ══════════════════════════════════════════════════════════════════════════
+// SAFETY & QUALITY — punch-list closure/overdue/PDF, pre-pour checklist,
+// toolbox-talk record. The punch list ALREADY had photos (R2 pipeline),
+// assignee and due date; this adds the missing closure step (note, who,
+// date, closure photos), overdue flags and a PDF. New records use their own
+// project-scoped cm_ keys (cm_prepour, cm_toolbox) so they sync via cm_all.
+// All photos reuse the existing geoStampImageFile → uploadFileToR2 pipeline.
+// ══════════════════════════════════════════════════════════════════════════
+function _plOverdue(p){ return !!(p.due && p.status!=='resolved' && p.due < ist()); }
+
+// shared photo upload (same pipeline as onPlPhotoChange)
+async function _sqUploadInto(input, arr, max, done){
+  var files = Array.from(input.files||[]); if (!files.length) return;
+  if (window._ENGINEER_MODE && window._ENGINEER_READONLY) { toast('👁️ Read-only access — ask the project owner for write permission to upload photos','err'); input.value=''; return; }
+  var room = max - arr.length;
+  if (room<=0) { toast('Maximum '+max+' photos allowed','err'); input.value=''; return; }
+  files = files.slice(0, room);
+  toast('☁️ Uploading photo(s)…','info');
+  for (var i=0;i<files.length;i++) {
+    try {
+      var dataUrl = await geoStampImageFile(files[i], 1000, 0.78, window.currentProjectId);
+      var url = await new Promise(function(resolve){
+        uploadFileToR2(dataURLtoBlob(dataUrl), 'site-photos', function(u, err){ resolve(u || dataUrl); if (!u) toast('⚠️ Photo kept locally only (upload failed: '+(err||'offline')+')','err'); });
+      });
+      arr.push({ id: uid(), src: url });
+    } catch(e) { console.error('photo processing failed', e); }
+  }
+  input.value = ''; done();
+}
+function _sqPhotoGrid(arr, rmFn){
+  if (!arr.length) return '';
+  return '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:6px">' + arr.map(function(p){
+    return '<div style="position:relative;aspect-ratio:1;border-radius:10px;overflow:hidden;border:1.5px solid #e5e7eb"><img src="'+p.src+'" onclick="qdprOpenImageViewer(this.src)" style="width:100%;height:100%;object-fit:cover;display:block">'
+      + '<button onclick="'+rmFn+'(\''+p.id+'\')" style="position:absolute;top:4px;right:4px;width:22px;height:22px;border-radius:50%;background:rgba(0,0,0,.62);color:#fff;border:none;font-size:13px;font-weight:700;cursor:pointer">×</button></div>';
+  }).join('') + '</div>';
+}
+function _sqAddPhotoBtn(onchange, n, max){
+  return '<label style="display:'+(n>=max?'none':'flex')+';align-items:center;justify-content:center;gap:6px;padding:9px;border-radius:10px;border:1.5px dashed #d1d5db;background:#f9fafb;color:#374151;font-size:12px;font-weight:700;cursor:pointer">📷 Add Photos ('+n+'/'+max+')<input type="file" accept="image/*" multiple style="display:none" onchange="'+onchange+'(this)"></label>';
+}
+var _SQ_INP = 'width:100%;padding:8px 9px;border:1px solid #e5e7eb;border-radius:9px;font-size:12.5px;background:#fff';
+
+// ── punch list: closure ─────────────────────────────────────────────────
+var _plCloseId = null, _plClosePhotos = [];
+function openPlClosure(id){
+  var p = lpl().find(function(x){ return x.id===id; }); if (!p) return;
+  _plCloseId = id; _plClosePhotos = [];
+  var ov = _raOverlay('pl-close-ov');
+  ov.innerHTML = '<div style="background:#f8fafc;border-radius:18px;padding:14px;width:100%;max-width:420px;max-height:92vh;overflow-y:auto">'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><div style="font-size:14px;font-weight:800;color:#1f2937">✅ Close punch item</div>'
+    + '<button onclick="closeRaOverlay(\'pl-close-ov\')" style="border:none;background:#fff;color:#6b7280;font-size:16px;padding:4px 10px;border-radius:10px;cursor:pointer">✕</button></div>'
+    + '<div style="font-size:12px;color:#6b7280;margin-bottom:10px">'+esc(p.title||'')+(p.location?(' · '+esc(p.location)):'')+'</div>'
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px"><input type="date" id="plc-date" value="'+ist()+'" style="'+_SQ_INP+'"><input id="plc-by" placeholder="Closed / verified by" value="'+esc(p.assigned||'')+'" style="'+_SQ_INP+'"></div>'
+    + '<textarea id="plc-note" rows="3" placeholder="What was done to close this (rectification details)" style="'+_SQ_INP+';margin-bottom:8px"></textarea>'
+    + '<div style="font-size:11.5px;font-weight:800;color:#374151;margin-bottom:5px">📷 Closure photos (optional)</div><div id="plc-photos"></div>'
+    + '<button onclick="savePlClosure()" style="width:100%;margin-top:8px;border:none;background:linear-gradient(135deg,#16a34a,#22c55e);color:#fff;font-size:13px;font-weight:800;padding:11px;border-radius:12px;cursor:pointer">Close item</button></div>';
+  _plcRender();
+}
+function _plcRender(){ var el = document.getElementById('plc-photos'); if (el) el.innerHTML = _sqPhotoGrid(_plClosePhotos,'plcRemove') + _sqAddPhotoBtn('onPlcPhoto', _plClosePhotos.length, PL_MAX_PHOTOS); }
+function onPlcPhoto(input){ _sqUploadInto(input, _plClosePhotos, PL_MAX_PHOTOS, _plcRender); }
+function plcRemove(id){ _plClosePhotos = _plClosePhotos.filter(function(p){ return p.id!==id; }); _plcRender(); }
+function savePlClosure(){
+  var list = lpl(), p = list.find(function(x){ return x.id===_plCloseId; }); if (!p) return;
+  var note = document.getElementById('plc-note').value.trim();
+  if (!note && !_plClosePhotos.length) { toast('Add a closure note or a photo','err'); return; }
+  p.status = 'resolved'; p.closedAt = document.getElementById('plc-date').value || ist();
+  p.closedBy = document.getElementById('plc-by').value.trim(); p.closureNote = note; p.closurePhotos = _plClosePhotos.slice(); p.__ts = Date.now();
+  spl(list); closeRaOverlay('pl-close-ov'); renderPunchList(); toast('Punch item closed','ok');
+}
+function reopenPunch(id){
+  var list = lpl(), p = list.find(function(x){ return x.id===id; }); if (!p) return;
+  p.status = 'open'; delete p.closedAt; delete p.closedBy; delete p.closureNote; delete p.closurePhotos; p.__ts = Date.now();
+  spl(list); renderPunchList(); toast('Reopened','ok');
+}
+function _plClosureHTML(p){
+  if (p.status!=='resolved' || (!p.closedAt && !p.closureNote)) return '';
+  return '<div style="margin-top:8px;padding:8px 10px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;font-size:12px;color:#166534">'
+    + '<b>Closed</b> '+esc(fd(p.closedAt)||'')+(p.closedBy?(' by '+esc(p.closedBy)):'')+(p.closureNote?('<div style="color:#374151;margin-top:2px">'+esc(p.closureNote)+'</div>'):'')
+    + ((p.closurePhotos&&p.closurePhotos.length)?('<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:6px">'+p.closurePhotos.map(function(ph){ return '<div style="aspect-ratio:1;border-radius:8px;overflow:hidden;border:1px solid #bbf7d0"><img src="'+ph.src+'" onclick="qdprOpenImageViewer(this.src)" style="width:100%;height:100%;object-fit:cover;display:block"></div>'; }).join('')+'</div>'):'')
+    + '<div style="margin-top:6px"><button onclick="reopenPunch(\''+p.id+'\')" style="border:none;background:#fff;color:#4f46e5;font-size:11px;font-weight:800;padding:4px 10px;border-radius:8px;cursor:pointer">↩ Reopen</button></div></div>';
+}
+
+// shared print document (house style)
+function _sqPrintDoc(title, rightTop, rightBottom, body){
+  var prof = lmergedProf();
+  var curProj = (window.projects||[]).find(function(p){ return p.id===window.currentProjectId; }) || {};
+  var companyBlock = '<span style="display:block;font-size:16px;font-weight:900;color:white;line-height:1.15">'+esc(prof.company||'Sanjineer')+'</span>'
+    + (curProj.name ? '<span style="display:block;font-size:11.5px;font-weight:700;color:rgba(255,255,255,0.85);margin-top:3px">'+esc(curProj.name)+'</span>' : '')
+    + (curProj.address ? '<span style="display:block;font-size:9px;color:rgba(255,255,255,0.65);margin-top:2px">'+esc(curProj.address)+'</span>' : '');
+  var rightBlock = '<span style="display:block;font-size:13px;font-weight:800;color:white;line-height:1.3">'+esc(title)+'</span>'
+    + '<span style="display:block;font-size:10.5px;color:rgba(255,255,255,0.85);margin-top:3px">'+esc(rightTop||'')+'</span>'
+    + (rightBottom ? '<span style="display:block;font-size:11px;font-weight:700;color:#ede9fe;margin-top:3px">'+esc(rightBottom)+'</span>' : '');
+  opw('<!DOCTYPE html><html><head><meta charset="UTF-8"><title>'+esc(title)+'</title><style>'+pcs()
+    +'table{width:100%;border-collapse:collapse;margin-bottom:14px}'
+    +'thead th{background:linear-gradient(135deg,#7c3aed,#a855f7);color:white;padding:6px 8px;font-size:10px;font-weight:700;text-align:left;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
+    +'td{border-bottom:1px solid #f3f4f6;font-size:10.5px;vertical-align:top;padding:5px 8px}tbody tr:nth-child(even){background:#f9fafb}'
+    +'.th{display:inline-block;width:46px;height:46px;border-radius:5px;overflow:hidden;border:1px solid #e5e7eb;margin:3px 3px 0 0}.th img{width:100%;height:100%;object-fit:cover}'
+    +'@media screen{.content{margin-top:126px}}</style></head><body>'
+    +'<div class="bar"><button class="bb" onclick="window.close()">&#8592; Back</button><span style="flex:1;font-weight:700">'+esc(title)+'</span>'
+    +'<button class="bp" onclick="try{window.focus()}catch(e){};try{window.print()}catch(e){};setTimeout(function(){try{window.print()}catch(e){}},350)">&#128438; Print</button>'
+    +'<button class="bx" onclick="window.close()">&#x2715;</button></div><div class="content">'
+    +_matPrintHeaderHTML(companyBlock, rightBlock)+body+_pdfFooter()+'</div></body></html>');
+}
+function _sqThumbs(arr){ return (arr||[]).map(function(p){ return '<span class="th"><img src="'+p.src+'"></span>'; }).join(''); }
+function _sqSign(a,b,c){ return '<div style="display:flex;justify-content:space-between;margin-top:34px;font-size:10px;color:#6b7280">'+[a,b,c].map(function(x){ return '<span style="border-top:1px solid #9ca3af;padding-top:4px;width:30%;text-align:center">'+x+'</span>'; }).join('')+'</div>'; }
+
+function printPunchList(){
+try{
+  var list = lpl(); if (!list.length) { toast('No punch items to print','err'); return; }
+  var ord = {open:0, progress:1, resolved:2};
+  list = list.slice().sort(function(a,b){ return (ord[a.status]-ord[b.status]) || ((a.due||'9999')>(b.due||'9999')?1:-1); });
+  var open = list.filter(function(p){ return p.status!=='resolved'; }).length, od = list.filter(_plOverdue).length;
+  var sl = {open:'Open', progress:'In Progress', resolved:'Closed'};
+  var rows = list.map(function(p,i){
+    var st = sl[p.status]||p.status, col = p.status==='resolved' ? '#166534' : (_plOverdue(p) ? '#991b1b' : '#92400e');
+    return '<tr><td>'+(i+1)+'</td><td><b>'+esc(p.title||'')+'</b>'+(p.category?('<div style="color:#6b7280">'+esc(p.category)+'</div>'):'')+(p.location?('<div style="color:#6b7280">📍 '+esc(p.location)+'</div>'):'')+_sqThumbs(p.photos)+'</td>'
+      +'<td>'+esc(p.priority||'—')+'</td><td>'+esc(p.assigned||'—')+'</td><td>'+esc(fd(p.date)||'')+'</td><td>'+esc(p.due?fd(p.due):'—')+'</td>'
+      +'<td style="font-weight:800;color:'+col+'">'+st+(_plOverdue(p)?'<div style="font-size:9px">OVERDUE</div>':'')+'</td>'
+      +'<td>'+(p.status==='resolved'?(esc(fd(p.closedAt)||'')+(p.closedBy?('<div>'+esc(p.closedBy)+'</div>'):'')+(p.closureNote?('<div style="color:#374151">'+esc(p.closureNote)+'</div>'):'')+_sqThumbs(p.closurePhotos)):'—')+'</td></tr>';
+  }).join('');
+  _sqPrintDoc('Punch List / Snag Register', ist(), 'Open '+open+' · Overdue '+od+' · Closed '+(list.length-open),
+    '<table><thead><tr><th>#</th><th>Issue</th><th>Priority</th><th>Assigned</th><th>Raised</th><th>Due</th><th>Status</th><th>Closure</th></tr></thead><tbody>'+rows+'</tbody></table>'+_sqSign('Raised by','Site Engineer','Project Manager'));
+}catch(err){ toast('Print error: '+err.message,'err'); console.error('printPunchList',err); }
+}
+
+// ── pre-pour checklist & toolbox talk ───────────────────────────────────
+var SQ_PP_ITEMS = [
+  'Formwork is aligned, level, plumb and rigid (props, bracing, wedges)',
+  'Formwork joints sealed; no leakage gaps',
+  'Shuttering oil / release agent applied',
+  'Reinforcement as per approved drawing (dia, spacing, laps, anchorage)',
+  'Reinforcement tied securely; free of loose rust, oil, mud',
+  'Cover blocks placed at correct spacing and thickness',
+  'Embedded items, sleeves, conduits, MEP inserts fixed and checked',
+  'Construction joint prepared (laitance removed, surface roughened and wetted)',
+  'Surface clean — no debris, standing water, binding wire cuttings',
+  'Concrete grade, slump and delivery chalan confirmed with supplier',
+  'Cube moulds, slump cone and test arrangements ready',
+  'Vibrators (with standby) and finishing tools ready',
+  'Pour sequence and construction-joint location planned',
+  'Access, edge protection and adequate lighting in place',
+  'Workers briefed and wearing required PPE',
+  'Curing arrangement ready',
+  'Engineer approval obtained to start the pour'
+];
+var SQ_TB_TOPICS = ['Working at height','PPE use','Excavation & shoring','Electrical safety','Scaffolding & formwork','Concrete pour safety','Manual handling','Fire safety','Housekeeping','Heat & hydration'];
+function lpp(){ try { return JSON.parse(safeLS.getItem(_pk('cm_prepour'))||'[]'); } catch(e) { return []; } }
+function spp(x){ if (_blockIfReadOnlyData()) return false; try { x = _autoStampArray(lpp(), x); } catch(e) {} safeLS.setItem(_pk('cm_prepour'), JSON.stringify(x)); _scheduleCloudPush(); return true; }
+function ltb(){ try { return JSON.parse(safeLS.getItem(_pk('cm_toolbox'))||'[]'); } catch(e) { return []; } }
+function stb(x){ if (_blockIfReadOnlyData()) return false; try { x = _autoStampArray(ltb(), x); } catch(e) {} safeLS.setItem(_pk('cm_toolbox'), JSON.stringify(x)); _scheduleCloudPush(); return true; }
+function _ppResult(r){
+  var a = r.items||[];
+  if (a.some(function(i){ return i.s==='no'; })) return {t:'HOLD — RECTIFY', bg:'#fee2e2', fg:'#991b1b'};
+  if (a.some(function(i){ return !i.s; })) return {t:'INCOMPLETE', bg:'#fef3c7', fg:'#92400e'};
+  return {t:'CLEARED TO POUR', bg:'#dcfce7', fg:'#166534'};
+}
+var _sqTab = 'pp', _sqD = null;
+function openSafetyQuality(tab){ if (tab) _sqTab = tab; _sqD = null; _sqRenderList(); }
+function _sqShell(inner){
+  var ov = _raOverlay('sq-ov');
+  var tb = function(k,l){ return '<button onclick="openSafetyQuality(\''+k+'\')" style="flex:1;border:none;padding:8px;border-radius:10px;font-size:12px;font-weight:800;cursor:pointer;background:'+(_sqTab===k?'#4f46e5':'#e5e7eb')+';color:'+(_sqTab===k?'#fff':'#374151')+'">'+l+'</button>'; };
+  ov.innerHTML = '<div style="background:#f8fafc;border-radius:18px;padding:12px;width:100%;max-width:460px;max-height:94vh;overflow-y:auto">'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><div style="font-size:14px;font-weight:800;color:#1f2937">🦺 Safety &amp; Quality</div>'
+    + '<button onclick="closeRaOverlay(\'sq-ov\')" style="border:none;background:#fff;color:#6b7280;font-size:16px;padding:4px 10px;border-radius:10px;cursor:pointer">✕</button></div>'
+    + '<div style="display:flex;gap:6px;margin-bottom:10px">'+tb('pp','Pre-pour checklist')+tb('tb','Toolbox talks')+'</div>'+inner+'</div>';
+}
+function _sqRenderList(){
+  var isPP = _sqTab==='pp';
+  var recs = (isPP ? lpp() : ltb()).slice().sort(function(a,b){ return (b.date||'')>(a.date||'')?1:-1; });
+  var cards = recs.map(function(r){
+    var head, chip='';
+    if (isPP) { var res = _ppResult(r); chip = '<span style="background:'+res.bg+';color:'+res.fg+';font-size:10px;font-weight:800;padding:2px 8px;border-radius:999px">'+res.t+'</span>'; head = '<b>'+esc(r.loc||'Pre-pour check')+'</b>'+(r.grade?(' · '+esc(r.grade)):''); }
+    else { head = '<b>'+esc(r.topic||'Toolbox talk')+'</b>'; chip = '<span style="background:#eef2ff;color:#4f46e5;font-size:10px;font-weight:800;padding:2px 8px;border-radius:999px">'+(r.attendees||[]).length+' attended</span>'; }
+    return '<div style="background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:10px 12px;margin-bottom:8px"><div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start"><div style="font-size:12.5px;color:#1f2937;line-height:1.5">'+head
+      +'<br><span style="color:#6b7280;font-size:11px">'+esc(fd(r.date)||r.date||'')+(!isPP&&r.loc?(' · '+esc(r.loc)):'')+(isPP&&r.checkedBy?(' · '+esc(r.checkedBy)):'')+(!isPP&&r.by?(' · '+esc(r.by)):'')+'</span></div>'+chip+'</div>'
+      +'<div style="display:flex;gap:6px;margin-top:8px;justify-content:flex-end"><button onclick="sqEdit(\''+r.id+'\')" style="border:none;background:#eef2ff;color:#4f46e5;font-size:10.5px;font-weight:800;padding:5px 10px;border-radius:8px;cursor:pointer">Open</button>'
+      +'<button onclick="'+(isPP?'printPrePour':'printToolbox')+'(\''+r.id+'\')" style="border:none;background:#f3f4f6;color:#374151;font-size:10.5px;font-weight:800;padding:5px 10px;border-radius:8px;cursor:pointer">🖨️ PDF</button>'
+      +'<button onclick="sqDel(\''+r.id+'\')" style="border:none;background:#fef2f2;color:#dc2626;font-size:10.5px;font-weight:800;padding:5px 10px;border-radius:8px;cursor:pointer">Del</button></div></div>';
+  }).join('') || '<div style="text-align:center;padding:24px 10px;color:#9ca3af;font-size:12.5px">Nothing recorded yet</div>';
+  _sqShell('<button onclick="sqNew()" style="width:100%;border:none;background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;font-size:12.5px;font-weight:800;padding:10px;border-radius:12px;cursor:pointer;margin-bottom:10px">+ New '+(isPP?'pre-pour checklist':'toolbox talk')+'</button>'+cards);
+}
+function sqNew(){
+  if (_sqTab==='pp') _sqD = { id:'pp'+Date.now().toString(36), date:ist(), loc:'', grade:'', items:SQ_PP_ITEMS.map(function(t){ return {t:t, s:''}; }), remarks:'', checkedBy:'', approvedBy:'', photos:[] };
+  else _sqD = { id:'tb'+Date.now().toString(36), date:ist(), time:'', loc:'', topic:'', by:'', attendees:[], points:'', actions:'', photos:[] };
+  _sqRenderForm();
+}
+function sqEdit(id){
+  var r = (_sqTab==='pp' ? lpp() : ltb()).find(function(x){ return x.id===id; }); if (!r) return;
+  _sqD = JSON.parse(JSON.stringify(r)); _sqRenderForm();
+}
+function sqDel(id){
+  askDel('Delete this record?', function(){
+    var isPP = _sqTab==='pp', all = isPP ? lpp() : ltb(), i = all.findIndex(function(x){ return x.id===id; }); if (i===-1) return;
+    if (typeof _addTombstone === 'function') _addTombstone((isPP?'pp__':'tb__')+id, Date.now());
+    all.splice(i,1); if (!(isPP ? spp(all) : stb(all))) return;
+    toast('Deleted','ok'); _sqRenderList();
+  });
+}
+function _sqF(f,v){ _sqD[f] = v; }
+function _sqPP(i,s){ _sqD.items[i].s = (_sqD.items[i].s===s ? '' : s); _sqRenderForm(); }
+function _sqTopic(t){ _sqD.topic = t; _sqRenderForm(); }
+function onSqPhoto(input){ _sqUploadInto(input, _sqD.photos, 4, _sqRenderForm); }
+function sqRmPhoto(id){ _sqD.photos = _sqD.photos.filter(function(p){ return p.id!==id; }); _sqRenderForm(); }
+function _sqRenderForm(){
+  var d = _sqD; if (!d) return;
+  var isPP = _sqTab==='pp', inp = _SQ_INP, body;
+  var photos = '<div style="font-size:11.5px;font-weight:800;color:#374151;margin:8px 0 5px">📷 Photos (optional)</div>'+_sqPhotoGrid(d.photos,'sqRmPhoto')+_sqAddPhotoBtn('onSqPhoto', d.photos.length, 4);
+  if (isPP) {
+    var res = _ppResult(d);
+    var seg = function(i,s,l,c){ var on = d.items[i].s===s; return '<button onclick="_sqPP('+i+',\''+s+'\')" style="border:1.5px solid '+(on?c:'#e5e7eb')+';background:'+(on?c:'#fff')+';color:'+(on?'#fff':'#6b7280')+';font-size:10.5px;font-weight:800;padding:4px 9px;border-radius:8px;cursor:pointer">'+l+'</button>'; };
+    body = '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px"><input type="date" value="'+esc(d.date)+'" oninput="_sqF(\'date\',this.value)" style="'+inp+'"><input value="'+esc(d.grade)+'" placeholder="Concrete grade (e.g. M25)" oninput="_sqF(\'grade\',this.value)" style="'+inp+'">'
+      + '<input value="'+esc(d.loc)+'" placeholder="Element / location (e.g. Slab L3)" oninput="_sqF(\'loc\',this.value)" style="'+inp+';grid-column:1/-1"></div>'
+      + d.items.map(function(it,i){
+          return '<div style="background:#fff;border:1px solid #e5e7eb;border-radius:11px;padding:7px 9px;margin-bottom:5px"><div style="font-size:11.5px;color:#1f2937;margin-bottom:5px">'+(i+1)+'. '+esc(it.t)+'</div><div style="display:flex;gap:5px">'+seg(i,'ok','✓ OK','#16a34a')+seg(i,'no','✗ Not OK','#dc2626')+seg(i,'na','N/A','#6b7280')+'</div></div>';
+        }).join('')
+      + '<div style="margin:8px 0;padding:8px 10px;border-radius:10px;background:'+res.bg+';color:'+res.fg+';font-size:12.5px;font-weight:900;text-align:center">'+res.t+'</div>'
+      + '<textarea rows="2" placeholder="Remarks / rectification required" oninput="_sqF(\'remarks\',this.value)" style="'+inp+';margin-bottom:8px">'+esc(d.remarks)+'</textarea>'
+      + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><input value="'+esc(d.checkedBy)+'" placeholder="Checked by" oninput="_sqF(\'checkedBy\',this.value)" style="'+inp+'"><input value="'+esc(d.approvedBy)+'" placeholder="Approved by" oninput="_sqF(\'approvedBy\',this.value)" style="'+inp+'"></div>';
+  } else {
+    body = '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px"><input type="date" value="'+esc(d.date)+'" oninput="_sqF(\'date\',this.value)" style="'+inp+'"><input type="time" value="'+esc(d.time)+'" oninput="_sqF(\'time\',this.value)" style="'+inp+'">'
+      + '<input value="'+esc(d.loc)+'" placeholder="Location / area" oninput="_sqF(\'loc\',this.value)" style="'+inp+'"><input value="'+esc(d.by)+'" placeholder="Conducted by" oninput="_sqF(\'by\',this.value)" style="'+inp+'"></div>'
+      + '<input value="'+esc(d.topic)+'" placeholder="Topic" oninput="_sqF(\'topic\',this.value)" style="'+inp+';margin-bottom:5px">'
+      + '<div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px">'+SQ_TB_TOPICS.map(function(t){ return '<button onclick="_sqTopic(\''+t+'\')" style="border:none;background:#eef2ff;color:#4f46e5;font-size:10.5px;font-weight:700;padding:4px 9px;border-radius:999px;cursor:pointer">'+t+'</button>'; }).join('')+'</div>'
+      + '<textarea rows="3" placeholder="Key points discussed" oninput="_sqF(\'points\',this.value)" style="'+inp+';margin-bottom:8px">'+esc(d.points)+'</textarea>'
+      + '<textarea rows="2" placeholder="Actions / follow-ups" oninput="_sqF(\'actions\',this.value)" style="'+inp+';margin-bottom:8px">'+esc(d.actions)+'</textarea>'
+      + '<textarea rows="4" placeholder="Attendees — one name per line (or comma separated)" oninput="_sqF(\'attendees\',this.value.split(/[\\n,]+/).map(function(x){return x.trim();}).filter(Boolean))" style="'+inp+'">'+esc((d.attendees||[]).join('\n'))+'</textarea>';
+  }
+  _sqShell('<div style="margin-bottom:6px"><button onclick="_sqD=null;_sqRenderList()" style="border:none;background:#eef2ff;color:#4f46e5;font-size:11.5px;font-weight:800;padding:6px 12px;border-radius:9px;cursor:pointer">← Back to list</button></div>'
+    + body + photos + '<button onclick="sqSave()" style="width:100%;margin-top:10px;border:none;background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;font-size:13px;font-weight:800;padding:11px;border-radius:12px;cursor:pointer">💾 Save</button>');
+}
+function sqSave(){
+  var d = _sqD; if (!d) return;
+  var isPP = _sqTab==='pp';
+  if (isPP && !(d.loc||'').trim()) { toast('Enter the element / location','err'); return; }
+  if (!isPP && !(d.topic||'').trim()) { toast('Enter the talk topic','err'); return; }
+  var all = isPP ? lpp() : ltb(), i = all.findIndex(function(x){ return x.id===d.id; });
+  var rec = JSON.parse(JSON.stringify(d)); rec.__ts = Date.now();
+  if (i>-1) all[i] = rec; else all.push(rec);
+  if (!(isPP ? spp(all) : stb(all))) return;
+  _sqD = null; toast('Saved','ok'); _sqRenderList();
+}
+function printPrePour(id){
+try{
+  var r = lpp().find(function(x){ return x.id===id; }); if (!r) return;
+  var res = _ppResult(r);
+  var rows = (r.items||[]).map(function(it,i){
+    var m = it.s==='ok' ? ['✓ OK','#166534'] : (it.s==='no' ? ['✗ NOT OK','#991b1b'] : (it.s==='na' ? ['N/A','#6b7280'] : ['—','#9ca3af']));
+    return '<tr><td>'+(i+1)+'</td><td>'+esc(it.t)+'</td><td style="font-weight:800;color:'+m[1]+';text-align:center">'+m[0]+'</td></tr>';
+  }).join('');
+  _sqPrintDoc('Pre-Pour Checklist', fd(r.date)||r.date||'', res.t,
+    '<div style="font-size:11px;color:#374151;margin-bottom:10px;line-height:1.6"><b>Element / location:</b> '+esc(r.loc||'')+(r.grade?(' &nbsp;·&nbsp; <b>Grade:</b> '+esc(r.grade)):'')+'</div>'
+    +'<table><thead><tr><th>#</th><th>Check</th><th style="text-align:center">Status</th></tr></thead><tbody>'+rows+'</tbody></table>'
+    +(r.remarks?('<div style="font-size:10.5px;color:#374151;margin-bottom:8px"><b>Remarks:</b> '+esc(r.remarks)+'</div>'):'')
+    +'<div style="font-size:13px;font-weight:900;color:'+res.fg+';margin-bottom:8px">Result: '+res.t+'</div>'+(r.photos&&r.photos.length?('<div>'+_sqThumbs(r.photos)+'</div>'):'')
+    +_sqSign('Checked by'+(r.checkedBy?(': '+esc(r.checkedBy)):''),'Approved by'+(r.approvedBy?(': '+esc(r.approvedBy)):''),'Contractor'));
+}catch(err){ toast('Print error: '+err.message,'err'); console.error('printPrePour',err); }
+}
+function printToolbox(id){
+try{
+  var r = ltb().find(function(x){ return x.id===id; }); if (!r) return;
+  var at = (r.attendees||[]).map(function(n,i){ return '<tr><td>'+(i+1)+'</td><td>'+esc(n)+'</td><td style="width:35%">&nbsp;</td></tr>'; }).join('');
+  _sqPrintDoc('Toolbox Talk Record', (fd(r.date)||r.date||'')+(r.time?(' · '+r.time):''), (r.attendees||[]).length+' attendees',
+    '<div style="font-size:11px;color:#374151;margin-bottom:10px;line-height:1.6"><b>Topic:</b> '+esc(r.topic||'')+(r.loc?(' &nbsp;·&nbsp; <b>Location:</b> '+esc(r.loc)):'')+(r.by?(' &nbsp;·&nbsp; <b>Conducted by:</b> '+esc(r.by)):'')+'</div>'
+    +(r.points?('<div style="font-size:11px;margin-bottom:8px"><b>Key points discussed</b><div style="white-space:pre-wrap;color:#374151">'+esc(r.points)+'</div></div>'):'')
+    +(r.actions?('<div style="font-size:11px;margin-bottom:10px"><b>Actions / follow-ups</b><div style="white-space:pre-wrap;color:#374151">'+esc(r.actions)+'</div></div>'):'')
+    +'<table><thead><tr><th>#</th><th>Attendee</th><th>Signature</th></tr></thead><tbody>'+(at||'<tr><td colspan="3" style="color:#9ca3af">No attendees recorded</td></tr>')+'</tbody></table>'
+    +(r.photos&&r.photos.length?('<div>'+_sqThumbs(r.photos)+'</div>'):'')+_sqSign('Conducted by'+(r.by?(': '+esc(r.by)):''),'Site Engineer','Safety Officer'));
+}catch(err){ toast('Print error: '+err.message,'err'); console.error('printToolbox',err); }
+}
+
+function updatePunchStatus(id,status){
+  if (status==='resolved') { openPlClosure(id); return; }var list=lpl(),p=list.find(function(x){return x.id===id;});if(p){p.status=status;p.__ts=Date.now();}spl(list);renderPunchList();toast('Updated','ok');}
 function delPunch(id){askDel('Delete this punch list item?',function(){if (typeof _addTombstone === 'function') _addTombstone('pl__'+id, Date.now()); var list=lpl().filter(function(p){return p.id!==id;});spl(list);renderPunchList();toast('Deleted','ok');});}
 
 // ============================================================
@@ -24042,6 +24685,316 @@ function saveContractorHike() {
 // list so an owner can hand a contractor (or an auditor) a clean paper
 // trail of exactly what changed, when, and why, without the day-to-day
 // payment noise mixed in.
+// ══════════════════════════════════════════════════════════════════════════
+// RA (RUNNING ACCOUNT) BILLS for contractors — extends the Subcontractor tab.
+// Own project-scoped cm_ key (syncs via cm_all). Quantities are CUMULATIVE
+// per bill; "previous" quantity is read automatically from the same
+// contractor's previous RA bill (matched by description + unit), so this
+// bill's work = cumulative to date − previous bills. Optional import of
+// this-period quantities from the existing Measurement Sheets.
+//   Net payable = this-bill work + GST − retention − TDS − other deductions
+//   Retention and TDS are % of this-bill work value; TDS is on the amount
+//   EXCLUDING GST (GST shown separately). Percentages are editable per bill.
+// ══════════════════════════════════════════════════════════════════════════
+var RAB_KEY = 'cm_rabills';
+var _raD = null;
+function lrab(){ try { return JSON.parse(safeLS.getItem(_pk(RAB_KEY))||'[]'); } catch(e) { return []; } }
+function srab(x){
+  if (_blockIfReadOnlyData()) return false;
+  try { x = _autoStampArray(lrab(), x); } catch(e) {}
+  safeLS.setItem(_pk(RAB_KEY), JSON.stringify(x)); _scheduleCloudPush(); return true;
+}
+function _raKey(it){ return ((it.desc||'').trim().toLowerCase())+'|'+((it.unit||'').trim().toLowerCase()); }
+function _raNum(v){ var n = parseFloat(v); return isNaN(n) ? 0 : n; }
+function _raPrev(bill, all){
+  var best = null;
+  (all||lrab()).forEach(function(b){
+    if (b.id!==bill.id && b.contractor===bill.contractor && (b.seq||0) < (bill.seq||0) && (!best || b.seq > best.seq)) best = b;
+  });
+  return best;
+}
+function _raCalc(bill, all, noPrevTotals){
+  all = all || lrab();
+  var prev = _raPrev(bill, all), pm = {};
+  if (prev) (prev.items||[]).forEach(function(it){ pm[_raKey(it)] = (pm[_raKey(it)]||0) + _raNum(it.cumQty); });
+  var rows = [], cumAmt = 0, prevAmt = 0;
+  (bill.items||[]).forEach(function(it){
+    var rate = _raNum(it.rate), cum = _raNum(it.cumQty), pq = pm[_raKey(it)] || 0;
+    var r = { desc:it.desc, unit:it.unit, rate:rate, cumQty:cum, prevQty:_q2(pq), curQty:_q2(cum-pq),
+              cumAmt:_q2(cum*rate), prevAmt:_q2(pq*rate), curAmt:_q2((cum-pq)*rate) };
+    cumAmt += r.cumAmt; prevAmt += r.prevAmt; rows.push(r);
+  });
+  var work = _q2(cumAmt - prevAmt);
+  var ret = _q2(work*_raNum(bill.retPct)/100), tds = _q2(work*_raNum(bill.tdsPct)/100), gst = _q2(work*_raNum(bill.gstPct)/100);
+  var other = 0; (bill.deds||[]).forEach(function(d){ other += _raNum(d.amount); }); other = _q2(other);
+  var net = _q2(work + gst - ret - tds - other);
+  var paid = 0; (bill.pays||[]).forEach(function(p){ paid += _raNum(p.amount); }); paid = _q2(paid);
+  var out = { rows:rows, cumAmt:_q2(cumAmt), prevAmt:_q2(prevAmt), work:work, ret:ret, tds:tds, gst:gst, other:other, net:net, paid:paid,
+              balance:_q2(net-paid), status:(net>0 && paid>=net-0.005) ? 'Paid' : (paid>0 ? 'Part paid' : 'Unpaid'),
+              prevBill:prev, prevRet:0, prevTds:0, prevNet:0, prevPaid:0 };
+  if (!noPrevTotals) {
+    all.forEach(function(b){
+      if (b.id!==bill.id && b.contractor===bill.contractor && (b.seq||0) < (bill.seq||0)) {
+        var c = _raCalc(b, all, true);
+        out.prevRet += c.ret; out.prevTds += c.tds; out.prevNet += c.net; out.prevPaid += c.paid;
+      }
+    });
+    out.prevRet = _q2(out.prevRet); out.prevTds = _q2(out.prevTds); out.prevNet = _q2(out.prevNet); out.prevPaid = _q2(out.prevPaid);
+  }
+  return out;
+}
+function _raContractors(){
+  return AD.filter(function(a){ return a.type==='contractor'; }).map(function(c){ return c.contractor_name || c.name || ''; }).filter(Boolean);
+}
+function _raOverlay(id){
+  var el = document.getElementById(id);
+  if (!el) {
+    el = document.createElement('div'); el.id = id;
+    el.style.cssText = 'position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:10px';
+    el.onclick = function(e){ if (e.target===el) { if (id==='ra-form-ov') { _raD = null; } el.remove(); } };
+    document.body.appendChild(el);
+  }
+  return el;
+}
+function closeRaOverlay(id){ var el = document.getElementById(id); if (el) el.remove(); if (id==='ra-form-ov') _raD = null; }
+
+function openRaList(){
+  var ov = _raOverlay('ra-list-ov');
+  var bills = lrab().slice().sort(function(a,b){ return (b.date||'')>(a.date||'')?1:((b.date||'')<(a.date||'')?-1:(b.seq||0)-(a.seq||0)); });
+  var all = lrab();
+  var rows = bills.map(function(b){
+    var c = _raCalc(b, all, true);
+    var col = c.status==='Paid' ? ['#dcfce7','#166534'] : (c.status==='Part paid' ? ['#fef3c7','#92400e'] : ['#fee2e2','#991b1b']);
+    return '<div style="background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:10px 12px;margin-bottom:8px">'
+      + '<div style="display:flex;justify-content:space-between;gap:8px"><div style="font-size:12.5px;color:#1f2937;line-height:1.5"><b>'+esc(b.contractor||'—')+'</b> · '+esc(b.no||'RA')
+      + '<br><span style="color:#6b7280;font-size:11px">'+esc(fd(b.date)||b.date||'')+(b.wo?(' · WO '+esc(b.wo)):'')+'</span></div>'
+      + '<div style="text-align:right"><div style="font-size:13px;font-weight:800;color:#059669">'+fc(c.net)+'</div>'
+      + '<span style="background:'+col[0]+';color:'+col[1]+';font-size:10px;font-weight:800;padding:2px 8px;border-radius:999px">'+c.status+(c.status!=='Paid'?(' · bal '+fc(c.balance)):'')+'</span></div></div>'
+      + '<div style="display:flex;gap:6px;margin-top:8px;justify-content:flex-end">'
+      + '<button onclick="openRaBill(\''+b.id+'\')" style="border:none;background:#eef2ff;color:#4f46e5;font-size:10.5px;font-weight:800;padding:5px 10px;border-radius:8px;cursor:pointer">Open / Pay</button>'
+      + '<button onclick="printRaBill(\''+b.id+'\')" style="border:none;background:#f3f4f6;color:#374151;font-size:10.5px;font-weight:800;padding:5px 10px;border-radius:8px;cursor:pointer">🖨️ PDF</button>'
+      + '<button onclick="delRaBill(\''+b.id+'\')" style="border:none;background:#fef2f2;color:#dc2626;font-size:10.5px;font-weight:800;padding:5px 10px;border-radius:8px;cursor:pointer">Del</button>'
+      + '</div></div>';
+  }).join('') || '<div style="text-align:center;padding:26px 10px;color:#9ca3af;font-size:12.5px">No RA bills yet</div>';
+  ov.innerHTML = '<div style="background:#f8fafc;border-radius:18px;padding:12px;width:100%;max-width:460px;max-height:92vh;overflow-y:auto">'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><div style="font-size:14px;font-weight:800;color:#1f2937">📐 RA Bills</div>'
+    + '<div style="display:flex;gap:6px"><button onclick="openRaBill(null)" style="border:none;background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;font-size:11.5px;font-weight:800;padding:7px 12px;border-radius:10px;cursor:pointer">+ New RA Bill</button>'
+    + '<button onclick="closeRaOverlay(\'ra-list-ov\')" style="border:none;background:#fff;color:#6b7280;font-size:16px;padding:4px 10px;border-radius:10px;cursor:pointer">✕</button></div></div>'
+    + rows + '</div>';
+}
+function delRaBill(id){
+  askDel('Delete this RA bill?', function(){
+    var all = lrab(), i = all.findIndex(function(b){ return b.id===id; });
+    if (i===-1) return;
+    if (typeof _addTombstone === 'function') _addTombstone('rab__'+id, Date.now());
+    all.splice(i,1); if (!srab(all)) return;
+    toast('Deleted','ok'); openRaList();
+  });
+}
+
+function openRaBill(id){
+  var all = lrab(), b = id ? all.find(function(x){ return x.id===id; }) : null;
+  if (b) { _raD = JSON.parse(JSON.stringify(b)); }
+  else {
+    _raD = { id: Date.now().toString(36), contractor:'', seq:1, no:'RA-1', date:ist(), wo:'', fromDate:'', toDate:'',
+             items:[{desc:'',unit:'',rate:'',cumQty:''}], retPct:5, tdsPct:1, gstPct:18, deds:[], pays:[], notes:'', _new:true };
+  }
+  _raRenderForm();
+}
+function _raPickContractor(name){
+  _raD.contractor = name;
+  if (_raD._new) {
+    var all = lrab(), mx = 0;
+    all.forEach(function(x){ if (x.contractor===name && (x.seq||0) > mx) mx = x.seq; });
+    _raD.seq = mx + 1; _raD.no = 'RA-' + _raD.seq;
+    var prev = _raPrev(_raD, all);
+    if (prev) {
+      // new bill starts from the previous one: same items/rates/rules, cumulative qty carried forward
+      _raD.items = (prev.items||[]).map(function(it){ return {desc:it.desc, unit:it.unit, rate:it.rate, cumQty:it.cumQty}; });
+      _raD.retPct = prev.retPct; _raD.tdsPct = prev.tdsPct; _raD.gstPct = prev.gstPct; _raD.wo = prev.wo || '';
+    }
+    _raRenderForm();
+  } else { _raLive(); }
+}
+function _raSet(f, v){ _raD[f] = v; _raLive(); }
+function _raItem(i, f, v){ _raD.items[i][f] = v; _raLive(); }
+function _raAddItem(){ _raD.items.push({desc:'',unit:'',rate:'',cumQty:''}); _raRenderForm(); }
+function _raDelItem(i){ _raD.items.splice(i,1); if (!_raD.items.length) _raD.items.push({desc:'',unit:'',rate:'',cumQty:''}); _raRenderForm(); }
+function _raAddDed(){ _raD.deds.push({label:'',amount:''}); _raRenderForm(); }
+function _raDed(i,f,v){ _raD.deds[i][f] = v; _raLive(); }
+function _raDelDed(i){ _raD.deds.splice(i,1); _raRenderForm(); }
+function _raAddPay(){
+  var d = document.getElementById('ra-pay-date').value || ist();
+  var amt = _raNum(document.getElementById('ra-pay-amt').value);
+  if (amt<=0) { toast('Enter the payment amount','err'); return; }
+  _raD.pays.push({ id:Date.now().toString(36), date:d, amount:amt, mode:document.getElementById('ra-pay-mode').value, ref:document.getElementById('ra-pay-ref').value.trim() });
+  _raRenderForm();
+}
+function _raDelPay(i){ _raD.pays.splice(i,1); _raRenderForm(); }
+function _raImportMeas(){
+  var sid = document.getElementById('ra-meas-sel').value; if (!sid) { toast('Pick a measurement sheet','err'); return; }
+  var sh = lmsheet().find(function(s){ return s.id===sid; }); if (!sh) return;
+  var prev = _raPrev(_raD, lrab()), pm = {};
+  if (prev) (prev.items||[]).forEach(function(it){ pm[_raKey(it)] = (pm[_raKey(it)]||0) + _raNum(it.cumQty); });
+  var agg = {}, ord = [];
+  (sh.rows||[]).forEach(function(r){
+    var d = (r.desc||'').trim(); if (!d) return;
+    var u = r.dispUnit || r.unit || '', k = d.toLowerCase()+'|'+u.toLowerCase();
+    if (!agg[k]) { agg[k] = {desc:d, unit:u, qty:0}; ord.push(k); }
+    agg[k].qty += _raNum(r.qty);
+  });
+  if (!ord.length) { toast('That sheet has no described rows','err'); return; }
+  // drop the empty starter row
+  _raD.items = _raD.items.filter(function(it){ return (it.desc||'').trim() || _raNum(it.rate) || _raNum(it.cumQty); });
+  ord.forEach(function(k){
+    var a = agg[k], ex = _raD.items.find(function(it){ return _raKey(it)===k; });
+    var cum = _q2((pm[k]||0) + a.qty);
+    if (ex) ex.cumQty = cum; else _raD.items.push({desc:a.desc, unit:a.unit, rate:'', cumQty:cum});
+  });
+  toast('Imported '+ord.length+' item(s) from '+(sh.sheetNo||'sheet')+' — enter rates','ok');
+  _raRenderForm();
+}
+
+function _raLive(){
+  if (!_raD) return;
+  var all = lrab().filter(function(b){ return b.id!==_raD.id; }); all.push(_raD);
+  var c = _raCalc(_raD, all);
+  c.rows.forEach(function(r, i){
+    var p = document.getElementById('ra-prev-'+i), q = document.getElementById('ra-cur-'+i), a = document.getElementById('ra-amt-'+i);
+    if (p) p.textContent = r.prevQty; if (q) q.textContent = r.curQty; if (a) a.textContent = fc(r.curAmt);
+  });
+  var t = document.getElementById('ra-totals'); if (!t) return;
+  var line = function(l, v, bold, col){ return '<div style="display:flex;justify-content:space-between;padding:2px 0;font-size:'+(bold?'13':'11.5')+'px;'+(bold?'font-weight:900;border-top:1.5px solid #c7d2fe;margin-top:3px;padding-top:5px;':'')+(col?('color:'+col+';'):'')+'"><span>'+l+'</span><span>'+v+'</span></div>'; };
+  t.innerHTML = line('Work done to date', fc(c.cumAmt)) + line('Less: previous bills', '− '+fc(c.prevAmt))
+    + line('This bill — work value', fc(c.work), true)
+    + line('+ GST ('+_raNum(_raD.gstPct)+'%)', fc(c.gst))
+    + line('− Retention ('+_raNum(_raD.retPct)+'%)', '− '+fc(c.ret)) + line('− TDS ('+_raNum(_raD.tdsPct)+'%)', '− '+fc(c.tds))
+    + (c.other ? line('− Other deductions', '− '+fc(c.other)) : '')
+    + line('NET PAYABLE', fc(c.net), true, '#059669')
+    + line('Paid so far', fc(c.paid)) + line('Balance', fc(c.balance), false, c.balance>0.005?'#991b1b':'#166534')
+    + (c.prevBill ? ('<div style="font-size:10px;color:#6b7280;margin-top:4px">Earlier bills: retention held '+fc(c.prevRet)+' · TDS deducted '+fc(c.prevTds)+' · net certified '+fc(c.prevNet)+' · paid '+fc(c.prevPaid)+'</div>') : '');
+}
+function _raRenderForm(){
+  var d = _raD; if (!d) return;
+  var ov = _raOverlay('ra-form-ov');
+  var inp = 'width:100%;padding:7px 8px;border:1px solid #e5e7eb;border-radius:9px;font-size:12px;background:#fff';
+  var cons = _raContractors();
+  if (d.contractor && cons.indexOf(d.contractor)===-1) cons.push(d.contractor);
+  var sheets = lmsheet();
+  var itemRows = d.items.map(function(it,i){
+    return '<div style="border:1px solid #e5e7eb;border-radius:11px;padding:7px;margin-bottom:6px;background:#fff">'
+      + '<div style="display:flex;gap:6px;margin-bottom:5px"><input value="'+esc(it.desc)+'" placeholder="Description of work" oninput="_raItem('+i+',\'desc\',this.value)" style="'+inp+';flex:1">'
+      + '<button onclick="_raDelItem('+i+')" style="border:none;background:#fef2f2;color:#dc2626;border-radius:8px;padding:0 9px;cursor:pointer">✕</button></div>'
+      + '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px">'
+      + '<input value="'+esc(it.unit)+'" placeholder="Unit" oninput="_raItem('+i+',\'unit\',this.value)" style="'+inp+'">'
+      + '<input type="number" step="any" inputmode="decimal" value="'+esc(it.rate)+'" placeholder="Rate" oninput="_raItem('+i+',\'rate\',this.value)" style="'+inp+'">'
+      + '<input type="number" step="any" inputmode="decimal" value="'+esc(it.cumQty)+'" placeholder="Cum. qty" oninput="_raItem('+i+',\'cumQty\',this.value)" style="'+inp+'"></div>'
+      + '<div style="display:flex;justify-content:space-between;font-size:10.5px;color:#6b7280;margin-top:4px"><span>Prev <b id="ra-prev-'+i+'">0</b></span><span>This bill <b id="ra-cur-'+i+'">0</b></span><span>Amount <b id="ra-amt-'+i+'">0</b></span></div></div>';
+  }).join('');
+  var dedRows = d.deds.map(function(x,i){
+    return '<div style="display:flex;gap:6px;margin-bottom:5px"><input value="'+esc(x.label)+'" placeholder="e.g. Advance recovery" oninput="_raDed('+i+',\'label\',this.value)" style="'+inp+';flex:2">'
+      + '<input type="number" step="any" inputmode="decimal" value="'+esc(x.amount)+'" placeholder="Amount" oninput="_raDed('+i+',\'amount\',this.value)" style="'+inp+';flex:1">'
+      + '<button onclick="_raDelDed('+i+')" style="border:none;background:#fef2f2;color:#dc2626;border-radius:8px;padding:0 9px;cursor:pointer">✕</button></div>';
+  }).join('');
+  var payRows = d.pays.map(function(p,i){
+    return '<div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;padding:4px 0;border-bottom:1px dashed #e5e7eb"><span>'+esc(fd(p.date)||p.date)+' · '+esc(p.mode||'')+(p.ref?(' · '+esc(p.ref)):'')+'</span><span><b>'+fc(p.amount)+'</b> <button onclick="_raDelPay('+i+')" style="border:none;background:none;color:#dc2626;cursor:pointer">✕</button></span></div>';
+  }).join('');
+  ov.innerHTML = '<div style="background:#f8fafc;border-radius:18px;padding:12px;width:100%;max-width:460px;max-height:94vh;overflow-y:auto">'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><div style="font-size:14px;font-weight:800;color:#1f2937">📐 '+esc(d.no||'RA Bill')+'</div>'
+    + '<button onclick="closeRaOverlay(\'ra-form-ov\')" style="border:none;background:#fff;color:#6b7280;font-size:16px;padding:4px 10px;border-radius:10px;cursor:pointer">✕</button></div>'
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">'
+    + '<div style="grid-column:1/-1"><select onchange="_raPickContractor(this.value)" style="'+inp+'"'+(d._new?'':' disabled')+'><option value="">Select contractor</option>'
+    + cons.map(function(n){ return '<option value="'+esc(n)+'"'+(n===d.contractor?' selected':'')+'>'+esc(n)+'</option>'; }).join('')+'</select></div>'
+    + '<input type="date" value="'+esc(d.date)+'" oninput="_raSet(\'date\',this.value)" style="'+inp+'">'
+    + '<input value="'+esc(d.wo)+'" placeholder="Work order ref" oninput="_raSet(\'wo\',this.value)" style="'+inp+'">'
+    + '<input type="date" value="'+esc(d.fromDate)+'" title="Period from" oninput="_raSet(\'fromDate\',this.value)" style="'+inp+'">'
+    + '<input type="date" value="'+esc(d.toDate)+'" title="Period to" oninput="_raSet(\'toDate\',this.value)" style="'+inp+'"></div>'
+    + '<div style="font-size:11.5px;font-weight:800;color:#374151;margin:6px 0">Work items <span style="font-weight:600;color:#9ca3af">(cumulative quantity to date)</span></div>'
+    + itemRows
+    + '<div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap"><button onclick="_raAddItem()" style="border:1.5px dashed #c7d2fe;background:#eef2ff;color:#4f46e5;font-size:11px;font-weight:800;padding:6px 12px;border-radius:9px;cursor:pointer">+ Add item</button>'
+    + (sheets.length ? ('<select id="ra-meas-sel" style="'+inp+';width:auto;flex:1"><option value="">Import from measurement sheet…</option>'+sheets.map(function(s){ return '<option value="'+esc(s.id)+'">'+esc((s.sheetNo||'')+' '+(s.title||'')+' '+(fd(s.date)||''))+'</option>'; }).join('')+'</select>'
+        + '<button onclick="_raImportMeas()" style="border:none;background:#eef2ff;color:#4f46e5;font-size:11px;font-weight:800;padding:6px 10px;border-radius:9px;cursor:pointer">Import</button>') : '')
+    + '</div>'
+    + '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:8px">'
+    + '<div><div style="font-size:10px;color:#6b7280">Retention %</div><input type="number" step="any" inputmode="decimal" value="'+esc(d.retPct)+'" oninput="_raSet(\'retPct\',this.value)" style="'+inp+'"></div>'
+    + '<div><div style="font-size:10px;color:#6b7280">TDS % (excl. GST)</div><input type="number" step="any" inputmode="decimal" value="'+esc(d.tdsPct)+'" oninput="_raSet(\'tdsPct\',this.value)" style="'+inp+'"></div>'
+    + '<div><div style="font-size:10px;color:#6b7280">GST %</div><input type="number" step="any" inputmode="decimal" value="'+esc(d.gstPct)+'" oninput="_raSet(\'gstPct\',this.value)" style="'+inp+'"></div></div>'
+    + '<div style="font-size:11.5px;font-weight:800;color:#374151;margin:4px 0">Other deductions</div>'+dedRows
+    + '<button onclick="_raAddDed()" style="border:none;background:#f3f4f6;color:#374151;font-size:11px;font-weight:800;padding:5px 10px;border-radius:8px;cursor:pointer;margin-bottom:8px">+ Deduction</button>'
+    + '<div id="ra-totals" style="background:#eef2ff;border:1px solid #c7d2fe;border-radius:12px;padding:9px 11px;margin-bottom:8px"></div>'
+    + '<div style="font-size:11.5px;font-weight:800;color:#374151;margin:4px 0">Payments against this bill</div>'+payRows
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0 8px"><input type="date" id="ra-pay-date" value="'+ist()+'" style="'+inp+'">'
+    + '<input type="number" step="any" inputmode="decimal" id="ra-pay-amt" placeholder="Amount paid" style="'+inp+'">'
+    + '<select id="ra-pay-mode" style="'+inp+'"><option>Bank</option><option>UPI</option><option>Cash</option><option>Cheque</option></select>'
+    + '<input id="ra-pay-ref" placeholder="Ref / UTR (opt)" style="'+inp+'">'
+    + '<button onclick="_raAddPay()" style="grid-column:1/-1;border:none;background:#ecfdf5;color:#047857;font-size:11.5px;font-weight:800;padding:7px;border-radius:9px;cursor:pointer">+ Record payment</button></div>'
+    + '<input value="'+esc(d.notes)+'" placeholder="Notes (opt)" oninput="_raSet(\'notes\',this.value)" style="'+inp+';margin-bottom:10px">'
+    + '<button onclick="saveRaBill()" style="width:100%;border:none;background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;font-size:13px;font-weight:800;padding:11px;border-radius:12px;cursor:pointer">💾 Save RA Bill</button>'
+    + '</div>';
+  _raLive();
+}
+function saveRaBill(){
+  var d = _raD; if (!d) return;
+  if (!d.contractor) { toast('Select a contractor','err'); return; }
+  var items = d.items.filter(function(it){ return (it.desc||'').trim(); });
+  if (!items.length) { toast('Add at least one work item','err'); return; }
+  var bad = items.some(function(it){ return _raNum(it.rate) <= 0; });
+  if (bad) { toast('Enter a rate for every item','err'); return; }
+  var rec = JSON.parse(JSON.stringify(d)); rec.items = items; delete rec._new;
+  var all = lrab(), i = all.findIndex(function(b){ return b.id===rec.id; });
+  if (i>-1) all[i] = rec; else all.push(rec);
+  if (!srab(all)) return;
+  _raD = null; closeRaOverlay('ra-form-ov'); toast('RA bill saved','ok');
+  if (document.getElementById('ra-list-ov')) openRaList();
+}
+
+function printRaBill(id){
+try{
+  var all = lrab(), b = all.find(function(x){ return x.id===id; });
+  if (!b) { toast('Bill not found','err'); return; }
+  var c = _raCalc(b, all);
+  var prof = lmergedProf();
+  var curProj = (window.projects||[]).find(function(p){ return p.id===window.currentProjectId; }) || {};
+  var companyBlock = '<span style="display:block;font-size:16px;font-weight:900;color:white;line-height:1.15">'+esc(prof.company||'Sanjineer')+'</span>'
+    + (curProj.name ? '<span style="display:block;font-size:11.5px;font-weight:700;color:rgba(255,255,255,0.85);margin-top:3px">'+esc(curProj.name)+'</span>' : '')
+    + (curProj.address ? '<span style="display:block;font-size:9px;color:rgba(255,255,255,0.65);margin-top:2px">'+esc(curProj.address)+'</span>' : '');
+  var rightBlock = '<span style="display:block;font-size:13px;font-weight:800;color:white;line-height:1.3">Running Account Bill — '+esc(b.no||'')+'</span>'
+    + '<span style="display:block;font-size:10.5px;color:rgba(255,255,255,0.85);margin-top:3px">'+esc(fd(b.date)||b.date||'')+'</span>'
+    + '<span style="display:block;font-size:11px;font-weight:700;color:#ede9fe;margin-top:3px">Net payable: '+fc(c.net)+'</span>';
+  var tr = c.rows.map(function(r,i){
+    return '<tr><td style="padding:5px 8px;color:#6b7280">'+(i+1)+'</td><td style="padding:5px 8px;font-weight:600;color:#1f2937">'+esc(r.desc||'')+'</td>'
+      +'<td style="padding:5px 8px;color:#6b7280">'+esc(r.unit||'')+'</td><td style="padding:5px 8px;text-align:right">'+fc(r.rate)+'</td>'
+      +'<td style="padding:5px 8px;text-align:right;color:#6b7280">'+r.prevQty+'</td><td style="padding:5px 8px;text-align:right;font-weight:700">'+r.curQty+'</td>'
+      +'<td style="padding:5px 8px;text-align:right;color:#6b7280">'+r.cumQty+'</td><td style="padding:5px 8px;text-align:right;font-weight:700;color:#059669">'+fc(r.curAmt)+'</td></tr>';
+  }).join('');
+  var sl = function(l,v,bold,col){ return '<tr'+(bold?' style="background:#f5f3ff"':'')+'><td style="padding:5px 8px;'+(bold?'font-weight:900;':'')+'">'+l+'</td><td style="padding:5px 8px;text-align:right;'+(bold?'font-weight:900;':'')+(col?('color:'+col+';'):'')+'">'+v+'</td></tr>'; };
+  var summary = sl('Work done to date', fc(c.cumAmt)) + sl('Less: previous bills', '− '+fc(c.prevAmt)) + sl('This bill — work value', fc(c.work), true)
+    + sl('Add: GST @ '+_raNum(b.gstPct)+'%', fc(c.gst)) + sl('Less: Retention @ '+_raNum(b.retPct)+'%', '− '+fc(c.ret)) + sl('Less: TDS @ '+_raNum(b.tdsPct)+'% (on value excl. GST)', '− '+fc(c.tds))
+    + (b.deds||[]).filter(function(d){ return _raNum(d.amount); }).map(function(d){ return sl('Less: '+esc(d.label||'Other deduction'), '− '+fc(_raNum(d.amount))); }).join('')
+    + sl('NET PAYABLE', fc(c.net), true, '#059669') + sl('Paid against this bill', fc(c.paid)) + sl('Balance payable', fc(c.balance), true, c.balance>0.005?'#991b1b':'#166534');
+  var pays = (b.pays||[]).map(function(p){ return '<tr><td style="padding:5px 8px">'+esc(fd(p.date)||p.date)+'</td><td style="padding:5px 8px">'+esc(p.mode||'')+'</td><td style="padding:5px 8px">'+esc(p.ref||'—')+'</td><td style="padding:5px 8px;text-align:right;font-weight:700">'+fc(p.amount)+'</td></tr>'; }).join('');
+  var html='<!DOCTYPE html><html><head><meta charset="UTF-8"><title>RA Bill '+esc(b.no||'')+'</title><style>'+pcs()
+    +'table{width:100%;border-collapse:collapse;margin-bottom:14px}'
+    +'thead th{background:linear-gradient(135deg,#7c3aed,#a855f7);color:white;padding:6px 8px;font-size:10px;font-weight:700;text-align:left;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
+    +'td{border-bottom:1px solid #f3f4f6;font-size:10.5px}tbody tr:nth-child(even){background:#f9fafb}'
+    +'@media screen{.content{margin-top:126px}}</style></head><body>'
+    +'<div class="bar"><button class="bb" onclick="window.close()">&#8592; Back</button><span style="flex:1;font-weight:700">RA Bill '+esc(b.no||'')+'</span>'
+    +'<button class="bp" onclick="try{window.focus()}catch(e){};try{window.print()}catch(e){};setTimeout(function(){try{window.print()}catch(e){}},350)">&#128438; Print</button>'
+    +'<button class="bx" onclick="window.close()">&#x2715;</button></div><div class="content">'
+    +_matPrintHeaderHTML(companyBlock, rightBlock)
+    +'<div style="font-size:11px;color:#374151;margin-bottom:10px;line-height:1.6"><b>Contractor:</b> '+esc(b.contractor||'')+(b.wo?(' &nbsp;·&nbsp; <b>Work order:</b> '+esc(b.wo)):'')
+    +(b.fromDate||b.toDate?(' &nbsp;·&nbsp; <b>Period:</b> '+esc(fd(b.fromDate)||'—')+' to '+esc(fd(b.toDate)||'—')):'')+(c.prevBill?(' &nbsp;·&nbsp; <b>Previous bill:</b> '+esc(c.prevBill.no||'')):'')+'</div>'
+    +'<table><thead><tr><th>#</th><th>Description</th><th>Unit</th><th style="text-align:right">Rate</th><th style="text-align:right">Prev Qty</th><th style="text-align:right">This Bill Qty</th><th style="text-align:right">Cum. Qty</th><th style="text-align:right">This Bill Amount</th></tr></thead><tbody>'+tr+'</tbody></table>'
+    +'<table style="max-width:420px;margin-left:auto"><tbody>'+summary+'</tbody></table>'
+    +(c.prevBill?('<div style="font-size:9.5px;color:#6b7280;margin-bottom:10px">Earlier bills of this contractor: retention held '+fc(c.prevRet)+' · TDS deducted '+fc(c.prevTds)+' · net certified '+fc(c.prevNet)+' · paid '+fc(c.prevPaid)+'</div>'):'')
+    +(pays?('<div style="font-size:11px;font-weight:800;color:#374151;margin:4px 0">Payments</div><table><thead><tr><th>Date</th><th>Mode</th><th>Reference</th><th style="text-align:right">Amount</th></tr></thead><tbody>'+pays+'</tbody></table>'):'')
+    +(b.notes?('<div style="font-size:10.5px;color:#6b7280;margin-bottom:10px">Notes: '+esc(b.notes)+'</div>'):'')
+    +'<div style="display:flex;justify-content:space-between;margin-top:34px;font-size:10px;color:#6b7280"><span style="border-top:1px solid #9ca3af;padding-top:4px;width:30%;text-align:center">Prepared by</span><span style="border-top:1px solid #9ca3af;padding-top:4px;width:30%;text-align:center">Checked / Certified</span><span style="border-top:1px solid #9ca3af;padding-top:4px;width:30%;text-align:center">Contractor</span></div>'
+    +_pdfFooter()+'</div></body></html>';
+  opw(html);
+}catch(err){toast('Print error: '+err.message,'err');console.error('printRaBill',err);}
+}
+
 function printContractorHikeReport(){
   var bills = lscb();
   var hikes = bills.filter(function(b){ return b.isHikeAdjustment; }).sort(function(a,b){ return (a.date||'').localeCompare(b.date||''); });
@@ -28170,8 +29123,20 @@ window._ENGINEER_MODE = false;
   try {
     var cid = localStorage.getItem('sanj_company_id');
     if (cid && localStorage.getItem('sanj_sub_grace_expired_' + cid) === '1') {
-      window._SUB_GRACE_EXPIRED = true;
-      window._SUB_LOCK_PROJECT_ID = localStorage.getItem('sanj_sub_lock_project_' + cid) || null;
+      // HARDENING: only trust the cached lock while the last-known
+      // subscription end still agrees with it (end + 3-day notice already
+      // passed). If the cache shows a future end (e.g. renewed on another
+      // device, or renewal landed while the app was closed) the flag is
+      // stale — drop it instead of re-locking until a network check.
+      var _cEnd = localStorage.getItem('sanj_company_sub_end');
+      var _cEndMs = _cEnd ? Date.parse(_cEnd) : NaN;
+      if (!isNaN(_cEndMs) && (_cEndMs + 3*24*60*60*1000) > Date.now()) {
+        localStorage.removeItem('sanj_sub_grace_expired_' + cid);
+        localStorage.removeItem('sanj_sub_lock_project_' + cid);
+      } else {
+        window._SUB_GRACE_EXPIRED = true;
+        window._SUB_LOCK_PROJECT_ID = localStorage.getItem('sanj_sub_lock_project_' + cid) || null;
+      }
     }
   } catch(e) {}
 })();
