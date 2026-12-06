@@ -577,16 +577,28 @@ self.addEventListener('fetch', function(e) {
 });
 `;
 
+    function _regBlobFallback() {
+      try {
+        var blob = new Blob([SW_CODE], { type: 'application/javascript' });
+        var swUrl = URL.createObjectURL(blob);
+        navigator.serviceWorker.register(swUrl, { scope: '/' })
+          .then(function(reg) {
+            // Periodically check for updates
+            setInterval(function() { reg.update(); }, 60 * 60 * 1000);
+          })
+          .catch(function(){});
+      } catch(e) {}
+    }
+    // Web Push needs a real script URL (browsers reject blob: service workers),
+    // so register the hosted /sw.js first; only fall back to the old inline
+    // worker if that file isn't deployed.
     try {
-      var blob = new Blob([SW_CODE], { type: 'application/javascript' });
-      var swUrl = URL.createObjectURL(blob);
-      navigator.serviceWorker.register(swUrl, { scope: '/' })
+      navigator.serviceWorker.register('/sw.js', { scope: '/' })
         .then(function(reg) {
-          // Periodically check for updates
           setInterval(function() { reg.update(); }, 60 * 60 * 1000);
         })
-        .catch(function(){});
-    } catch(e) {}
+        .catch(function() { _regBlobFallback(); });
+    } catch(e) { _regBlobFallback(); }
   })();
 
   // ── 2. Offline Mutation Queue (IndexedDB-backed) ────────────────────────────
@@ -6969,7 +6981,20 @@ function _wsSelectProject(p) {
       </div>
     </div>
 
-    <!-- Dashboard View -->
+        <div style="background:linear-gradient(180deg,rgba(255,255,255,0.10),rgba(255,255,255,0.03));border:1px solid rgba(255,255,255,0.10);border-radius:10px;padding:7px 10px;margin-bottom:5px;cursor:pointer;" onclick="openPushSettings()">
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <div style="display:flex;align-items:center;gap:7px">
+          <span style="font-size:15px">🔔</span>
+          <div style="display:flex;flex-direction:column;gap:1px">
+            <span style="font-size:11px;font-weight:700;color:#fff">Notifications</span>
+            <span style="font-size:9px;font-weight:500;color:rgba(255,255,255,0.45)">Low stock, cube tests, schedule deadlines &amp; PO approvals</span>
+          </div>
+        </div>
+        <span style="font-size:11px;color:rgba(255,255,255,0.4)">›</span>
+      </div>
+    </div>
+
+<!-- Dashboard View -->
     <!-- Signatures section -->
     <div id="sett-sig-section" style="background:linear-gradient(180deg,rgba(255,255,255,0.10),rgba(255,255,255,0.03));border:1px solid rgba(255,255,255,0.10);border-radius:10px;padding:7px 10px;margin-bottom:5px;">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:7px">
@@ -24750,13 +24775,123 @@ function _raOverlay(id){
   var el = document.getElementById(id);
   if (!el) {
     el = document.createElement('div'); el.id = id;
-    el.style.cssText = 'position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:10px';
+    el.style.cssText = 'position:fixed;inset:0;z-index:600000;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:10px';
     el.onclick = function(e){ if (e.target===el) { if (id==='ra-form-ov') { _raD = null; } el.remove(); } };
     document.body.appendChild(el);
   }
   return el;
 }
 function closeRaOverlay(id){ var el = document.getElementById(id); if (el) el.remove(); if (id==='ra-form-ov') _raD = null; }
+
+// ══════════════════════════════════════════════════════════════════════════
+// PUSH NOTIFICATIONS (installed PWA / browser). Server side: edge functions
+// push-api (public key + test) and send-reminders (pg_cron, every 15 min),
+// table push_subscriptions (one row per device, own rows only via RLS).
+// Categories: stock (low materials), cube (7/28-day tests), schedule (task
+// last dates), po (PO requested / approved / rejected / changed).
+// Needs a REAL service worker file (/sw.js): browsers do not accept blob:
+// URLs for service workers, so push cannot run from the inline fallback.
+// ══════════════════════════════════════════════════════════════════════════
+var PUSH_CATS = [
+  ['stock','📦','Low materials stock','Daily alert when an item is at or below its minimum'],
+  ['cube','🧪','Cube tests (7 / 28 day)','On the due day, the day before, and while overdue'],
+  ['schedule','📅','Schedule task last dates','On the last date, the day before, and while overdue'],
+  ['po','🧾','Purchase orders','Owner: new PO requests · Site team: approved / rejected / changed'],
+  ['att','👷','Attendance not marked','If nobody is marked by your cut-off time (workers must exist)'],
+  ['pay','💰','Contractor payments due','Owner: unpaid contractor / RA bill balances older than your credit days — repeats weekly'],
+  ['sub','⏰','Subscription expiring','Owner: 3 days before, on the day, and during the notice period']
+];
+function _pushPrefs(){
+  var d = {stock:true,cube:true,schedule:true,po:true,att:true,pay:true,sub:true,attTime:'11:00',payDays:15,skipSun:true};
+  try { var p = JSON.parse(localStorage.getItem('sanj_push_prefs')||'null'); if (p) return Object.assign(d, p); } catch(e) {}
+  return d;
+}
+function _b64ToU8(b64){
+  var pad = '='.repeat((4 - b64.length % 4) % 4), b = (b64 + pad).replace(/-/g,'+').replace(/_/g,'/');
+  var raw = atob(b), out = new Uint8Array(raw.length);
+  for (var i=0;i<raw.length;i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+function _pushSupported(){ return ('serviceWorker' in navigator) && ('PushManager' in window) && ('Notification' in window); }
+async function _pushReg(){ try { return (await navigator.serviceWorker.getRegistration('/')) || null; } catch(e) { return null; } }
+async function _pushState(){
+  var st = { supported:_pushSupported(), permission:(typeof Notification!=='undefined'?Notification.permission:'denied'), subscribed:false, haveSW:false };
+  if (!st.supported) return st;
+  var reg = await _pushReg(); st.haveSW = !!reg;
+  if (reg) { try { st.subscribed = !!(await reg.pushManager.getSubscription()); } catch(e) {} }
+  return st;
+}
+async function pushEnable(){
+  try {
+    if (!_pushSupported()) { toast('Notifications are not supported here. On iPhone: add Sanjineer to the Home Screen first (iOS 16.4+).','err'); return; }
+    var sess = _sb && (await _sb.auth.getSession()).data.session;
+    if (!sess) { toast('Sign in to Sanjineer Cloud first','err'); return; }
+    var reg = await _pushReg();
+    if (!reg || !reg.active) { toast('Notification service worker is not installed yet. Upload sw.js next to the app and reload.','err'); return; }
+    var perm = await Notification.requestPermission();
+    if (perm !== 'granted') { toast('Notifications were blocked — allow them in your browser / phone settings','err'); return; }
+    var kr = await _sb.functions.invoke('push-api', { body:{ action:'key' } });
+    if (kr.error || !kr.data || !kr.data.publicKey) { toast('Notifications are not switched on on the server yet','err'); return; }
+    var sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly:true, applicationServerKey:_b64ToU8(kr.data.publicKey) });
+    var j = sub.toJSON();
+    var up = await _sb.from('push_subscriptions').upsert({ endpoint:j.endpoint, p256dh:j.keys.p256dh, auth:j.keys.auth, prefs:_pushPrefs(), ua:(navigator.userAgent||'').slice(0,200), last_seen_at:new Date().toISOString() }, { onConflict:'endpoint' });
+    if (up.error) { toast('Could not save notification settings: '+up.error.message,'err'); return; }
+    toast('🔔 Notifications enabled on this device','ok');
+  } catch(e) { console.error('pushEnable', e); toast('Could not enable notifications: '+(e.message||e),'err'); }
+  openPushSettings();
+}
+async function pushDisable(){
+  try {
+    var reg = await _pushReg(), sub = reg && await reg.pushManager.getSubscription();
+    if (sub) { await _sb.from('push_subscriptions').delete().eq('endpoint', sub.endpoint); await sub.unsubscribe(); }
+    toast('Notifications turned off on this device','ok');
+  } catch(e) { toast('Could not turn off: '+(e.message||e),'err'); }
+  openPushSettings();
+}
+async function pushToggleCat(cat, on){ return pushSetPref(cat, !!on); }
+async function pushSetPref(key, val){
+  var p = _pushPrefs(); p[key] = val; localStorage.setItem('sanj_push_prefs', JSON.stringify(p));
+  try {
+    var reg = await _pushReg(), sub = reg && await reg.pushManager.getSubscription();
+    if (sub) await _sb.from('push_subscriptions').update({ prefs:p }).eq('endpoint', sub.endpoint);
+  } catch(e) {}
+}
+async function pushSendTest(){
+  try {
+    var r = await _sb.functions.invoke('push-api', { body:{ action:'test' } });
+    if (r.error) { toast('Test failed: '+r.error.message,'err'); return; }
+    if (r.data && r.data.configured === false) { toast('Push keys are not set on the server yet','err'); return; }
+    toast(r.data && r.data.sent ? 'Test notification sent' : 'No device is registered — turn notifications on first', r.data && r.data.sent ? 'ok' : 'err');
+  } catch(e) { toast('Test failed: '+(e.message||e),'err'); }
+}
+async function openPushSettings(){
+  var ov = _raOverlay('push-ov'), st = await _pushState(), p = _pushPrefs();
+  var msg = '';
+  if (!st.supported) msg = 'This browser can’t receive push notifications. On Android use Chrome (or Samsung Internet / Edge). On iPhone, add Sanjineer to the Home Screen (iOS 16.4 or later) and open it from there.';
+  else if (!st.haveSW) msg = 'The notification service worker isn’t installed yet — the app needs the sw.js file next to it. Reload after it’s uploaded.';
+  else if (st.permission === 'denied') msg = 'Notifications are blocked for this app. Allow them in your browser or phone settings, then come back.';
+  var rows = PUSH_CATS.map(function(c){
+    return '<label style="display:flex;align-items:center;justify-content:space-between;gap:10px;background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:9px 11px;margin-bottom:7px;cursor:pointer">'
+      + '<span style="font-size:12.5px;color:#1f2937;line-height:1.4"><b>'+c[1]+' '+c[2]+'</b><br><span style="font-size:10.5px;color:#6b7280">'+c[3]+'</span></span>'
+      + '<input type="checkbox" '+(p[c[0]]!==false?'checked':'')+' onchange="pushToggleCat(\''+c[0]+'\',this.checked)" style="width:20px;height:20px;flex-shrink:0"></label>';
+  }).join('');
+  ov.innerHTML = '<div style="background:#f8fafc;border-radius:18px;padding:14px;width:100%;max-width:420px;max-height:92vh;overflow-y:auto">'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><div style="font-size:14px;font-weight:800;color:#1f2937">🔔 Notifications</div>'
+    + '<button onclick="closeRaOverlay(\'push-ov\')" style="border:none;background:#fff;color:#6b7280;font-size:16px;padding:4px 10px;border-radius:10px;cursor:pointer">✕</button></div>'
+    + (msg ? '<div style="background:#fef3c7;color:#92400e;border-radius:10px;padding:8px 10px;font-size:11.5px;margin-bottom:10px">'+msg+'</div>' : '')
+    + '<div style="font-size:11.5px;font-weight:800;color:#374151;margin-bottom:6px">This device: <span style="color:'+(st.subscribed?'#166534':'#6b7280')+'">'+(st.subscribed?'ON':'OFF')+'</span></div>'
+    + (st.subscribed
+        ? '<div style="display:flex;gap:8px;margin-bottom:12px"><button onclick="pushSendTest()" style="flex:1;border:none;background:#eef2ff;color:#4f46e5;font-size:12px;font-weight:800;padding:9px;border-radius:10px;cursor:pointer">Send test</button><button onclick="pushDisable()" style="flex:1;border:none;background:#fef2f2;color:#dc2626;font-size:12px;font-weight:800;padding:9px;border-radius:10px;cursor:pointer">Turn off</button></div>'
+        : '<button onclick="pushEnable()" style="width:100%;border:none;background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;font-size:13px;font-weight:800;padding:11px;border-radius:12px;cursor:pointer;margin-bottom:12px">Turn on notifications</button>')
+    + '<div style="font-size:11.5px;font-weight:800;color:#374151;margin-bottom:6px">Alert me about</div>'+rows
+    + '<div style="font-size:11.5px;font-weight:800;color:#374151;margin:10px 0 6px">Timing</div>'
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:6px">'
+    + '<div><div style="font-size:10px;color:#6b7280;margin-bottom:2px">Attendance cut-off (IST)</div><input type="time" value="'+esc(p.attTime||'11:00')+'" onchange="pushSetPref(\'attTime\',this.value||\'11:00\')" style="width:100%;padding:7px 8px;border:1px solid #e5e7eb;border-radius:9px;font-size:12px;background:#fff"></div>'
+    + '<div><div style="font-size:10px;color:#6b7280;margin-bottom:2px">Payment credit days</div><input type="number" min="1" max="120" value="'+esc(p.payDays||15)+'" onchange="pushSetPref(\'payDays\',Math.max(1,parseInt(this.value)||15))" style="width:100%;padding:7px 8px;border:1px solid #e5e7eb;border-radius:9px;font-size:12px;background:#fff"></div></div>'
+    + '<label style="display:flex;align-items:center;gap:8px;font-size:11.5px;color:#374151;margin-bottom:6px"><input type="checkbox" '+(p.skipSun!==false?'checked':'')+' onchange="pushSetPref(\'skipSun\',this.checked)" style="width:18px;height:18px"> Skip attendance alert on Sundays</label>'
+    + '<div style="font-size:10px;color:#9ca3af;margin-top:6px">Daily alerts arrive after 9:00 AM IST. Checks run every 15 minutes.</div></div>';
+}
 
 function openRaList(){
   var ov = _raOverlay('ra-list-ov');
@@ -24941,6 +25076,7 @@ function saveRaBill(){
   var bad = items.some(function(it){ return _raNum(it.rate) <= 0; });
   if (bad) { toast('Enter a rate for every item','err'); return; }
   var rec = JSON.parse(JSON.stringify(d)); rec.items = items; delete rec._new;
+  try { var _ac = lrab().filter(function(b){ return b.id!==rec.id; }); _ac.push(rec); rec.netPayable = _raCalc(rec, _ac).net; } catch(e) {}
   var all = lrab(), i = all.findIndex(function(b){ return b.id===rec.id; });
   if (i>-1) all[i] = rec; else all.push(rec);
   if (!srab(all)) return;
