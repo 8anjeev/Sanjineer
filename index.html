@@ -73,7 +73,8 @@
   <meta http-equiv="Expires" content="0">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <link rel="manifest" id="pwa-manifest">
+  <link rel="manifest" id="pwa-manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-192.png">
   <style id="tw">
 /* RESET */
 *,::before,::after{box-sizing:border-box}
@@ -2159,6 +2160,7 @@ self.addEventListener('fetch', function(e) {
   function _showUpgradePopup(featureName) {
     var plan = _UPGRADE_FEATURE_PLAN[featureName] || 'pro';
     var planLabel = plan === 'enterprise' ? 'ENTERPRISE' : 'PRO';
+    if (typeof _isPlayApp === 'function' && _isPlayApp() && typeof _showPlayUpgradeDialog === 'function') { _showPlayUpgradeDialog(featureName, plan); return; }
     var existing = document.getElementById('_proj-input-modal');
     if (existing) existing.remove();
     var modal = document.createElement('div');
@@ -5445,6 +5447,7 @@ function _wsRetry() { if (window._wsLastUser) _wsStart(window._wsLastUser, windo
 function _wsShowCreateWorkspace() {
   _wsBody(
     '<p style="' + _wsTitleStyle + '">Get started</p>' +
+    ((typeof _isPlayApp === 'function' && _isPlayApp()) ? '<button style="' + _wsCardStylePro + '" onclick="_wsCreatePersonal(\'free\')"><b>🆓 Start Free</b><br><span style="font-size:11px;color:rgba(255,255,255,.65);">Full app · 1 project · cloud backup</span></button>' : '') +
     '<button style="' + _wsCardStyle + '" onclick="_wsGoOffline()"><b>💾 Continue Offline</b><br><span style="font-size:11px;color:rgba(255,255,255,.5);">Use the app locally, no cloud</span></button>' +
     '<button style="' + _wsCardStyle + '" onclick="_wsShowJoinForm()"><b>🤝 Join a Project</b><br><span style="font-size:11px;color:rgba(255,255,255,.5);">Have a project code from your admin?</span></button>' +
     '<button style="' + _wsCardStylePro + '" onclick="_wsShowProForm()"><b>⭐ Pro — ₹30/m</b><br><span style="font-size:11px;color:rgba(255,255,255,.55);">1 user · 10 projects</span></button>' +
@@ -5669,6 +5672,7 @@ function _wsLaunchPayment(plan, companyRow) {
   _wsOpenPayment(plan, companyRow.company_id);
 }
 function _wsOpenPayment(plan, companyId) {
+  if (_playGate()) return;
   var p = PLAN_PRICING[plan];
   var userId = window._wsLastUser && window._wsLastUser.id;
   var openIt = function() {
@@ -5933,8 +5937,11 @@ function _settShowPlanManage() {
     } else if (isOwner && plan === 'enterprise' && !isExpired) {
       html += '<p style="font-size:11px;color:rgba(255,255,255,.5);margin:8px 0;">You\'re on our top plan. 🎉</p>';
     }
+    if (isOwner && !_isPlayApp()) html += '<div id="ws-autopay-slot"></div>';
+    html += '<button style="' + _wsBtnStyle + 'text-align:center;background:rgba(239,68,68,.12);box-shadow:none;border:1px solid rgba(239,68,68,.3);color:#fca5a5;margin-top:4px;" onclick="_wsDeleteAccountPrompt()">🗑 Delete my account</button>';
     html += '<button style="' + _wsBtnStyle + 'text-align:center;background:rgba(255,255,255,.08);box-shadow:none;margin-top:4px;" onclick="_wsCloseAccountPanel()">← Back</button>';
     _wsBody(html);
+    if (isOwner) _wsRenderAutopay(companyId, plan);
   };
 
   // BUGFIX: this used to trust the cached plan value and, if it read
@@ -5985,6 +5992,7 @@ function _settShowPlanManage() {
   });
 }
 function _wsUpgradeToPro() {
+  if (_playGate()) return;
   var companyId = window._wsCompanyId || safeLS.getItem(WS_COMPANY_KEY);
   if (!companyId) { toast('⚠️ No active workspace found — log in first', 'err'); return; }
   var gen = window._wsPollGen;
@@ -6018,6 +6026,7 @@ function _wsUpgradeToPro() {
   } else { openIt(); }
 }
 function _wsUpgradeToEnterprise() {
+  if (_playGate()) return;
   var companyId = window._wsCompanyId || safeLS.getItem(WS_COMPANY_KEY);
   if (!companyId) { toast('⚠️ No active workspace found — log in first', 'err'); return; }
   var gen = window._wsPollGen;
@@ -18027,7 +18036,16 @@ try {
       icons: icons
     };
     var el = document.getElementById('pwa-manifest');
-    if (el) el.href = URL.createObjectURL(new Blob([JSON.stringify(m)],{type:'application/json'}));
+    // A real /manifest.webmanifest (needed for Google Play packaging) is linked in the HTML.
+    // Only if that file is not deployed (missing / served as a web page) fall back to the
+    // old runtime-generated manifest so installability does not regress.
+    if (el) {
+      var _blobHref = URL.createObjectURL(new Blob([JSON.stringify(m)],{type:'application/json'}));
+      fetch('/manifest.webmanifest', { method:'GET', cache:'no-store' }).then(function(r){
+        var ct = (r.headers.get('content-type')||'').toLowerCase();
+        if (!r.ok || (ct.indexOf('json')===-1 && ct.indexOf('manifest')===-1)) el.href = _blobHref;
+      }).catch(function(){ el.href = _blobHref; });
+    }
   }
 
   // Try to draw logo onto canvas with royal green background
@@ -24891,6 +24909,279 @@ async function openPushSettings(){
     + '<div><div style="font-size:10px;color:#6b7280;margin-bottom:2px">Payment credit days</div><input type="number" min="1" max="120" value="'+esc(p.payDays||15)+'" onchange="pushSetPref(\'payDays\',Math.max(1,parseInt(this.value)||15))" style="width:100%;padding:7px 8px;border:1px solid #e5e7eb;border-radius:9px;font-size:12px;background:#fff"></div></div>'
     + '<label style="display:flex;align-items:center;gap:8px;font-size:11.5px;color:#374151;margin-bottom:6px"><input type="checkbox" '+(p.skipSun!==false?'checked':'')+' onchange="pushSetPref(\'skipSun\',this.checked)" style="width:18px;height:18px"> Skip attendance alert on Sundays</label>'
     + '<div style="font-size:10px;color:#9ca3af;margin-top:6px">Daily alerts arrive after 9:00 AM IST. Checks run every 15 minutes.</div></div>';
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// GOOGLE PLAY APP MODE + AUTO-PAY
+// 1) When the app runs inside the Android Play Store app (Trusted Web Activity),
+//    every payment button is replaced: by an "Open web app" button
+//    (PLAY_PAYMENT_MODE = 'weblink') or by a plain note (= 'neutral').
+//    Detection: the TWA launches with referrer android-app://<package> (or ?twa=1);
+//    it is kept in sessionStorage ONLY (localStorage is shared with Chrome, which
+//    would wrongly hide payments in the normal browser too).
+// 2) Auto-pay: Razorpay Subscriptions via the razorpay-subscribe edge function;
+//    renewals are applied by razorpay-webhook (subscription.charged).
+// Policy note: a link from inside the Play app to a web purchase page is only
+// allowed by Google in some programs/regions — flip PLAY_PAYMENT_MODE to 'neutral'
+// (one word) to remove the link if Google objects.
+// ══════════════════════════════════════════════════════════════════════════
+var PLAY_PAYMENT_MODE = 'weblink';
+var WEB_APP_URL = 'https://app.sanjineer.in/';
+function _isPlayApp(){
+  try {
+    if (/[?&]twa=1\b/.test(location.search) || (document.referrer||'').indexOf('android-app://')===0) sessionStorage.setItem('sanj_play_app','1');
+    return sessionStorage.getItem('sanj_play_app')==='1';
+  } catch(e) { return false; }
+}
+function _openWebApp(){
+  var url = WEB_APP_URL + '?from=play';
+  try {
+    if (/Android/i.test(navigator.userAgent)) {
+      // explicit Chrome intent so it opens in the browser, not back inside this app
+      location.href = 'intent://app.sanjineer.in/?from=play#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=' + encodeURIComponent(url) + ';end';
+      return;
+    }
+  } catch(e) {}
+  window.open(url, '_blank', 'noopener');
+}
+function _playGate(){ if (!_isPlayApp()) return false; if (PLAY_PAYMENT_MODE==='weblink') _openWebApp(); return true; }
+var _PLAY_PAY_SEL = '[onclick*="_wsUpgradeTo"],[onclick*="_wsOpenPayment"],[onclick*="_wsStartAutopay"],[onclick*="_wsCancelAutopay"],[onclick*="_wsShowProForm"],[onclick*="_wsShowEnterpriseForm"],[onclick*="_wsSubmitProForm"],[onclick*="_wsCreateEnterprise"]';
+var _PLAY_PRICE_RE = /₹\s?(30|99|199)\s?\/\s?(m|month)\b/i;
+// Hides every payment button and plan price inside `root` (default: whole page).
+// Chooser buttons (Pro / Enterprise on "Get started") are removed silently — a "Start Free" button
+// replaces them; every other payment button is replaced by ONE "Open web app" block per container.
+function _playScrub(root){
+  if (!_isPlayApp()) return;
+  root = root || document.body;
+  if (!root || root.nodeType !== 1) return;
+  var list = Array.prototype.slice.call(root.querySelectorAll(_PLAY_PAY_SEL));
+  if (root.matches && root.matches(_PLAY_PAY_SEL)) list.unshift(root);
+  var done = [];
+  list.forEach(function(el){
+    var parent = el.parentNode; if (!parent) return;
+    var oc = el.getAttribute('onclick') || '';
+    var silent = /_wsShowProForm|_wsShowEnterpriseForm|_wsSubmitProForm|_wsCreateEnterprise/.test(oc);
+    if (!silent && done.indexOf(parent) === -1) {
+      done.push(parent);
+      var note = document.createElement('div');
+      note.setAttribute('data-play-note','1');
+      note.style.cssText = 'margin:8px 0;padding:10px 12px;border-radius:12px;background:rgba(255,255,255,.08);color:#fff;font-size:12px;line-height:1.5;text-align:center;';
+      note.innerHTML = PLAY_PAYMENT_MODE==='weblink'
+        ? '<div style="margin-bottom:8px">Plans are managed on our web app.</div><button onclick="event.stopPropagation();_openWebApp()" style="width:100%;padding:10px;border:none;border-radius:10px;background:linear-gradient(135deg,#f59e0b,#f97316);color:#fff;font-weight:800;font-size:13px;cursor:pointer">🌐 Open web app</button>'
+        : '<div>Plans are not managed in this app.</div>';
+      parent.insertBefore(note, el);
+    }
+    if (el.parentNode) el.parentNode.removeChild(el);
+  });
+  // plan prices written as plain text (e.g. "₹30/month" lines in the login / sign-up cards)
+  var tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null), n, hits = [];
+  while ((n = tw.nextNode())) { if (_PLAY_PRICE_RE.test(n.nodeValue) || /subscription required/i.test(n.nodeValue)) hits.push(n); }
+  hits.forEach(function(t){
+    var host = t.parentElement; if (!host) return;
+    var tgt = host.closest('p') || host;
+    if (tgt.parentElement && tgt.parentElement.tagName === 'DIV' && tgt.parentElement.children.length <= 2) tgt = tgt.parentElement;
+    tgt.style.display = 'none'; tgt.setAttribute('data-play-hidden','1');
+  });
+}
+function _playHidePayments(){ _playScrub(document.body); }
+(function(){
+  if (!_isPlayApp()) return;
+  var start = function(){
+    try {
+      new MutationObserver(function(muts){
+        muts.forEach(function(m){ Array.prototype.forEach.call(m.addedNodes, function(nd){ if (nd.nodeType === 1) _playScrub(nd); }); });
+      }).observe(document.body, {childList:true, subtree:true});
+    } catch(e) {}
+    _playScrub(document.body);
+  };
+  if (document.body) start(); else document.addEventListener('DOMContentLoaded', start);
+})();
+
+// Upgrade dialog shown INSTEAD of the normal upgrade popup inside the Play app: no prices, no purchase button.
+var PLAY_FEATURE_TEXT = {
+  'Multiple Projects': 'Adding a new project is a Pro feature — create up to 10 projects.',
+  'Cross-Device Sharing': 'Sharing a project is an Enterprise feature — create multiple users under one company.',
+  'Purchase Order Approvals': 'Purchase order approvals are an Enterprise feature — your team requests, you approve.',
+  'Sales Manager': 'Sales Manager is an Enterprise feature — manage buildings, flats, pricing and bookings.',
+  'Logo Upload': 'Adding your company logo is a Pro feature.',
+  'Owner Dashboard': 'The Owner Dashboard is a Pro feature.',
+  'Partner Investment Tracker': 'The Partner Investment Tracker is a Pro feature.'
+};
+function _copyWebAppLink(){
+  var done = function(){ toast('Web app link copied','ok'); };
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(WEB_APP_URL).then(done, function(){ _copyFallback(done); }); return; }
+  } catch(e) {}
+  _copyFallback(done);
+}
+function _copyFallback(done){
+  try {
+    var ta = document.createElement('textarea'); ta.value = WEB_APP_URL; ta.style.cssText = 'position:fixed;opacity:0;top:0;left:0';
+    document.body.appendChild(ta); ta.focus(); ta.select(); document.execCommand('copy'); document.body.removeChild(ta); done();
+  } catch(e) { toast('Copy this link: ' + WEB_APP_URL, 'info'); }
+}
+function _showPlayUpgradeDialog(featureName, plan){
+  var isEnt = plan === 'enterprise';
+  var label = isEnt ? 'ENTERPRISE' : 'PRO';
+  var text = PLAY_FEATURE_TEXT[featureName] || ((featureName || 'This feature') + ' is ' + (isEnt ? 'an Enterprise' : 'a Pro') + ' feature.');
+  var existing = document.getElementById('_proj-input-modal'); if (existing) existing.remove();
+  var link = PLAY_PAYMENT_MODE === 'weblink';
+  var modal = document.createElement('div');
+  modal.id = '_proj-input-modal';
+  modal.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.65);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);padding:20px;';
+  modal.innerHTML =
+    '<div style="background:#1e1b4b;border:1px solid rgba(255,255,255,0.15);border-radius:18px;padding:22px 18px;width:100%;max-width:320px;box-shadow:0 24px 60px rgba(0,0,0,0.6);text-align:center;">'
+    + '<div style="font-size:32px;margin-bottom:12px">👑</div>'
+    + '<p style="font-size:15px;font-weight:800;color:#fff;margin:0 0 8px">' + label + ' Feature</p>'
+    + '<p style="font-size:12.5px;color:rgba(255,255,255,0.75);margin:0 0 10px;line-height:1.55">' + text + '</p>'
+    + '<p style="font-size:11.5px;color:rgba(255,255,255,0.5);margin:0 0 18px;line-height:1.5">'
+    + (link ? 'Plans are managed on our web app. You are already signed in there.' : 'Plans are not managed in this app.') + '</p>'
+    + '<div style="display:flex;gap:10px;">'
+    + '<button id="_play-back" style="flex:1;padding:10px;background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.12);border-radius:10px;color:rgba(255,255,255,0.7);font-size:13px;font-weight:700;cursor:pointer;">Back</button>'
+    + (link ? '<button id="_play-ok" style="flex:1;padding:10px;background:linear-gradient(135deg,#f59e0b,#f97316);border:none;border-radius:10px;color:#fff;font-size:13px;font-weight:800;cursor:pointer;">OK</button>' : '')
+    + '</div>'
+    + (link ? '<button id="_play-copy" style="width:100%;margin-top:10px;padding:9px;background:none;border:1px solid rgba(255,255,255,0.18);border-radius:10px;color:#c7d2fe;font-size:12px;font-weight:700;cursor:pointer;">📋 Copy web app link</button>' : '')
+    + '</div>';
+  document.body.appendChild(modal);
+  document.getElementById('_play-back').onclick = function(){ modal.remove(); };
+  if (link) {
+    document.getElementById('_play-ok').onclick = function(){ modal.remove(); _openWebApp(); };
+    document.getElementById('_play-copy').onclick = _copyWebAppLink;
+  }
+  modal.addEventListener('pointerdown', function(e){ if (e.target === modal) modal.remove(); });
+}
+
+// Arriving from the Play app's "Open web app" button: go straight to the plan screen
+(function(){
+  if (!/[?&]from=play\b/.test(location.search) || _isPlayApp()) return;
+  window.addEventListener('load', function(){
+    setTimeout(function(){ if (window._wsLastUser && typeof _settShowPlanManage === 'function') _settShowPlanManage(); }, 2500);
+  });
+})();
+
+function _loadRazorpay(cb){
+  if (typeof Razorpay !== 'undefined') { cb(); return; }
+  var s = document.createElement('script');
+  s.src = 'https://checkout.razorpay.com/v1/checkout.js';
+  s.onload = cb;
+  s.onerror = function(){ toast('⚠️ Payment gateway failed to load — check your connection','err'); };
+  document.head.appendChild(s);
+}
+async function _wsStartAutopay(plan){
+  if (_playGate()) return;
+  var companyId = window._wsCompanyId || safeLS.getItem(WS_COMPANY_KEY);
+  if (!companyId) { toast('⚠️ No active workspace found — log in first','err'); return; }
+  toast('Setting up auto-pay…','info');
+  var r; try { r = await _sb.functions.invoke('razorpay-subscribe', { body:{ action:'create', company_id:companyId, plan:plan } }); } catch(e) { r = { error:e }; }
+  var d = r && r.data;
+  if (!d || !d.subscription_id) {
+    var msg = (d && d.error) || '';
+    if (!msg && r && r.error && r.error.context && r.error.context.json) { try { var j = await r.error.context.json(); msg = (j && j.error) || ''; } catch(e) {} }
+    toast('Auto-pay setup failed: ' + (msg || (r && r.error && r.error.message) || 'try again'), 'err');
+    return;
+  }
+  _wsCloseAccountPanel();
+  var gen = window._wsPollGen;
+  _loadRazorpay(function(){
+    try {
+      var rzp = new Razorpay({
+        key: d.key_id, subscription_id: d.subscription_id,
+        name: 'Sanjineer Cloud', description: 'Auto-renew — ' + (plan==='enterprise' ? 'Enterprise' : 'Pro') + ' (monthly)',
+        prefill: { email: window._wsLastEmail || safeLS.getItem(ADMIN_EMAIL_KEY) || '' },
+        theme: { color:'#4f46e5' },
+        handler: function(){ toast('✅ Auto-pay set up — activating…','ok'); _wsPollAutopay(companyId, 0, gen); },
+        modal: { ondismiss: function(){ toast('Auto-pay setup cancelled','info'); } }
+      });
+      rzp.on('payment.failed', function(resp){ toast('Payment failed: ' + ((resp && resp.error && resp.error.description) || 'Try again'), 'err'); });
+      rzp.open();
+    } catch(e) { toast('⚠️ ' + e.message, 'err'); }
+  });
+}
+function _wsPollAutopay(companyId, n, gen){
+  _sb.from('subscriptions').select('autopay_status,plan_tier,payment_status,current_period_end').eq('company_id', companyId).maybeSingle().then(function(r){
+    var row = r && r.data;
+    if (row && row.autopay_status === 'active') {
+      toast('🔁 Auto-pay is ON','ok');
+      if (row.payment_status === 'paid') {
+        safeLS.setItem(WS_CPLAN_KEY, row.plan_tier);
+        safeLS.setItem(WS_CEND_KEY, row.current_period_end || '');
+        if (typeof window._applyPlanFromCompany === 'function') window._applyPlanFromCompany(row.plan_tier);
+        if (typeof _settRefreshLoginBtn === 'function') _settRefreshLoginBtn();
+      }
+      return;
+    }
+    if (gen !== window._wsPollGen) return;
+    if (n >= 30) { toast('Still confirming with your bank — check Settings → Cloud Account in a minute','info'); return; }
+    setTimeout(function(){ _wsPollAutopay(companyId, n+1, gen); }, 2000);
+  }).catch(function(){
+    if (gen !== window._wsPollGen || n >= 30) return;
+    setTimeout(function(){ _wsPollAutopay(companyId, n+1, gen); }, 2000);
+  });
+}
+async function _wsCancelAutopay(){
+  if (!confirm('Turn off auto-pay? Your current plan stays active until its end date, then it will not renew.')) return;
+  var companyId = window._wsCompanyId || safeLS.getItem(WS_COMPANY_KEY); if (!companyId) return;
+  toast('Turning off auto-pay…','info');
+  var r; try { r = await _sb.functions.invoke('razorpay-subscribe', { body:{ action:'cancel', company_id:companyId } }); } catch(e) { r = { error:e }; }
+  if (!r || r.error) { toast('Could not turn off auto-pay — try again','err'); return; }
+  toast('Auto-pay turned off','ok');
+  _settShowPlanManage();
+}
+async function _wsRenderAutopay(companyId, plan){
+  var slot = document.getElementById('ws-autopay-slot'); if (!slot || _isPlayApp()) return;
+  var row = {};
+  try { var r = await _sb.from('subscriptions').select('autopay_status,autopay_plan,current_period_end,payment_status').eq('company_id', companyId).maybeSingle(); row = (r && r.data) || {}; } catch(e) { return; }
+  var st = row.autopay_status || '';
+  var card = 'display:block;width:100%;box-sizing:border-box;text-align:left;padding:10px 12px;margin:6px 0;border-radius:12px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.06);color:#fff;font-size:12px;cursor:pointer;';
+  var sub = 'color:rgba(255,255,255,.6);font-size:11px;';
+  var html = '';
+  if (st === 'active') {
+    var nm = row.autopay_plan === 'enterprise' ? 'Enterprise ₹99/month' : 'Pro ₹30/month';
+    var nx = row.current_period_end ? (' · next payment around ' + new Date(row.current_period_end).toLocaleDateString('en-IN',{day:'numeric',month:'short'})) : '';
+    html = '<div style="'+card+'cursor:default"><b>🔁 Auto-pay is ON</b><br><span style="'+sub+'">'+nm+nx+'</span></div>'
+         + '<button style="'+card+'background:rgba(239,68,68,.12);border-color:rgba(239,68,68,.3);color:#fca5a5;text-align:center" onclick="_wsCancelAutopay()"><b>Turn off auto-pay</b></button>';
+  } else if (plan === 'pro' || plan === 'enterprise') {
+    var failed = (st === 'halted' || st === 'payment_pending');
+    html = '<button style="'+card+'" onclick="_wsStartAutopay(\''+plan+'\')"><b>'+(failed ? '⚠️ Last auto-pay failed — set it up again' : '🔁 Turn on auto-pay')+'</b><br><span style="'+sub+'">'
+         + (plan==='enterprise' ? 'Enterprise ₹99' : 'Pro ₹30') + ' per month · renews automatically · cancel any time</span></button>';
+  } else {
+    html = '<button style="'+card+'" onclick="_wsStartAutopay(\'pro\')"><b>⭐ Start Pro with auto-pay</b><br><span style="'+sub+'">₹30 per month · renews automatically · cancel any time</span></button>'
+         + '<button style="'+card+'" onclick="_wsStartAutopay(\'enterprise\')"><b>🏢 Start Enterprise with auto-pay</b><br><span style="'+sub+'">₹99 per month · renews automatically · cancel any time</span></button>';
+  }
+  slot.innerHTML = html;
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// ACCOUNT DELETION REQUEST (required by Google Play: an in-app way to start deletion).
+// Writes one row to account_deletion_requests (own row only, RLS). Deletion itself is
+// processed by the owner within 30 days, as stated on /delete-account.html.
+// ══════════════════════════════════════════════════════════════════════════
+function _wsDeleteAccountPrompt(){
+  var email = window._wsLastEmail || safeLS.getItem(ADMIN_EMAIL_KEY) || '';
+  var ov = _raOverlay('del-acct-ov');
+  ov.innerHTML = '<div style="background:#1e1b4b;border:1px solid rgba(255,255,255,.15);border-radius:18px;padding:20px 18px;width:100%;max-width:330px;color:#fff;text-align:center">'
+    + '<div style="font-size:30px;margin-bottom:8px">🗑️</div>'
+    + '<p style="font-size:15px;font-weight:800;margin:0 0 8px">Delete your account?</p>'
+    + '<p style="font-size:12px;color:rgba(255,255,255,.7);line-height:1.55;margin:0 0 10px">We will permanently delete <b>' + esc(email || 'your account') + '</b>, and the projects, records and files you own, within 30 days. This cannot be undone. If you have auto-pay on, we turn it off.</p>'
+    + '<input id="del-acct-confirm" placeholder="Type DELETE to confirm" autocapitalize="characters" style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#fff;font-size:13px;text-align:center;margin-bottom:12px">'
+    + '<div style="display:flex;gap:10px"><button onclick="closeRaOverlay(\'del-acct-ov\')" style="flex:1;padding:10px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12);border-radius:10px;color:rgba(255,255,255,.75);font-size:13px;font-weight:700;cursor:pointer">Cancel</button>'
+    + '<button id="del-acct-go" onclick="_wsDeleteAccountSubmit()" style="flex:1;padding:10px;background:#dc2626;border:none;border-radius:10px;color:#fff;font-size:13px;font-weight:800;cursor:pointer">Request deletion</button></div></div>';
+}
+async function _wsDeleteAccountSubmit(){
+  var v = ((document.getElementById('del-acct-confirm') || {}).value || '').trim().toUpperCase();
+  if (v !== 'DELETE') { toast('Type DELETE to confirm','err'); return; }
+  var email = window._wsLastEmail || safeLS.getItem(ADMIN_EMAIL_KEY) || '';
+  if (!_sb || !email) { toast('Sign in to Sanjineer Cloud first','err'); return; }
+  var btn = document.getElementById('del-acct-go'); if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
+  var r; try { r = await _sb.from('account_deletion_requests').insert({ email: email }); } catch(e) { r = { error:e }; }
+  var dup = r && r.error && (r.error.code === '23505' || /duplicate|unique/i.test(r.error.message || ''));
+  if (r && r.error && !dup) { toast('Could not send the request — try again','err'); if (btn) { btn.disabled = false; btn.textContent = 'Request deletion'; } return; }
+  var ov = _raOverlay('del-acct-ov');
+  ov.innerHTML = '<div style="background:#1e1b4b;border:1px solid rgba(255,255,255,.15);border-radius:18px;padding:20px 18px;width:100%;max-width:330px;color:#fff;text-align:center">'
+    + '<div style="font-size:30px;margin-bottom:8px">✅</div>'
+    + '<p style="font-size:15px;font-weight:800;margin:0 0 8px">' + (dup ? 'Request already received' : 'Request received') + '</p>'
+    + '<p style="font-size:12px;color:rgba(255,255,255,.7);line-height:1.55;margin:0 0 14px">Your account and data will be deleted within 30 days. We will confirm by email at <b>' + esc(email) + '</b>.</p>'
+    + '<button onclick="closeRaOverlay(\'del-acct-ov\')" style="width:100%;padding:10px;background:linear-gradient(135deg,#4f46e5,#7c3aed);border:none;border-radius:10px;color:#fff;font-size:13px;font-weight:800;cursor:pointer">OK</button></div>';
 }
 
 function openRaList(){
