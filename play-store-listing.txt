@@ -1,0 +1,109 @@
+SANJINEER — GOOGLE PLAY STORE LISTING KIT
+==========================================
+Copy each block into the matching box in Play Console (Grow > Store presence > Main store listing).
+
+APP NAME (max 30)  [27]
+Sanjineer: Construction App
+
+SHORT DESCRIPTION (max 80)  [67]
+Run your site: attendance, materials, bills, schedules and reports.
+
+FULL DESCRIPTION (max 4000)  [1649]
+Sanjineer is a construction management app for site engineers, contractors and builders. Keep every site record in one place, share it with your team and print professional PDF reports.
+
+WHAT YOU CAN DO
+
+Attendance and wages
+• Mark worker attendance, overtime and advances
+• Track wages and print attendance sheets
+
+Materials and purchase orders
+• Track stock in and out with minimum-stock alerts
+• Raise purchase orders and approve or reject them
+• Record material expenses against suppliers
+
+Daily progress
+• Daily progress reports (DPR) with photos
+• Machinery usage logs
+• Site photos with optional location and time stamp
+
+Contractors and bills
+• Contractor and subcontractor bill tracker
+• Running-account (RA) bills with previous-bill deductions, retention, TDS and GST
+• Payment tracking and measurement sheets
+
+Quality and safety
+• Concrete (RMC) purchase records
+• Cube test register with 7-day and 28-day tests and pass / fail result
+• Pre-pour checklist and toolbox-talk records
+• Punch list (snags) with photos, assignee, due date and closure
+
+Schedule and reports
+• Task schedule with last-date tracking
+• One-tap PDF reports in a clean, professional format
+
+Team and cloud
+• Invite your team and give each person a role
+• Cloud backup and sync across devices
+• Keeps working with a weak site connection and syncs when you are back online
+
+Notifications (you choose which)
+• Low stock, cube tests due, schedule deadlines, purchase order approvals, attendance not marked, payments due and plan reminders
+
+Sanjineer is built for Indian construction sites and works in rupees (₹).
+
+Questions or feedback? Write to us at Sanjineer.pvt@gmail.com.
+
+--------------------------------------------------------------------
+OTHER LISTING FIELDS
+--------------------------------------------------------------------
+App or game:            App
+Free or paid:           Free (cannot be changed later). Subscriptions are separate — see PAYMENTS NOTE.
+Category:               Business   (alternative: Productivity)
+Tags:                   Business tools, Construction (pick what Play offers)
+Contact email:          Sanjineer.pvt@gmail.com
+Website:                https://app.sanjineer.in
+Privacy policy URL:     https://app.sanjineer.in/privacy-policy.html
+Account deletion URL:   https://app.sanjineer.in/delete-account.html   (App content > Data safety > Data deletion)
+
+GRAPHICS
+App icon (512x512):     icon-512.png
+Feature graphic:        play-feature-graphic-1024x500.png
+Phone screenshots:      2 to 8 screenshots taken from your own phone (see steps in chat). Suggested: Attendance, Materials, DPR,
+                        RA Bill, Cube register, Punch list, Notifications, Reports/PDF.
+
+--------------------------------------------------------------------
+APP CONTENT SECTION (answers to review — check each against what you actually do)
+--------------------------------------------------------------------
+Target audience:        18 and over. Not designed for children.
+Content rating (IARC):  Category "Utility, Productivity, Communication or other".
+                        Answer NO to violence, sexual content, drugs, gambling, user-generated public content, location sharing with other users.
+                        Expected result: Everyone / 3+.
+Ads:                    No ads.
+App access:             Provide a test login for reviewers (an email + password of a demo account with some data).
+News app / COVID / Government / Financial features:
+                        Not a news app; no COVID features; not a government app.
+                        Financial features: choose "My app doesn't provide any financial features" — the app does bookkeeping but is not a bank, loan or payment app.
+
+DATA SAFETY FORM — suggested answers (review before submitting; you are responsible for accuracy)
+Does the app collect or share user data?        Yes
+Is all data encrypted in transit?               Yes (HTTPS)
+Can users request data deletion?                Yes — https://app.sanjineer.in/delete-account.html
+
+Data collected (all: Collected = yes, Shared = no, Optional = no unless noted; purpose = App functionality + Account management):
+  Personal info ......... Name, Email address, User IDs
+  Photos and videos ..... Photos
+  Files and docs ........ Files and docs
+  Location .............. Precise location   (Optional — only if Geo Tag is on)
+  App activity .......... Other user-generated content (site records, reports)
+  Device or other IDs ... Device or other IDs (push notification address; Optional)
+  Financial info ........ Purchase history (plan / payment status only; card and UPI details are handled by Razorpay and not collected)
+Note on "Shared": Supabase, Cloudflare and Razorpay act as service providers processing data on your behalf — Google does not count that as "sharing".
+
+--------------------------------------------------------------------
+PAYMENTS NOTE (important — read before submitting)
+--------------------------------------------------------------------
+Google's payments policy treats cloud / business software subscriptions as digital services that normally must use Google Play Billing
+when sold inside an app distributed on Google Play. Selling a Razorpay subscription inside the Android app can get the app rejected.
+Safest options: (a) let people subscribe only on the website and keep the Android app to sign-in and use, with no purchase button or payment
+link; (b) use Google Play Billing; (c) apply to Google's alternative-billing programme for India. Decide this BEFORE you build the Android package.
