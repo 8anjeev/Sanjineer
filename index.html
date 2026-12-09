@@ -25090,9 +25090,16 @@ async function _wsStartAutopay(plan){
         prefill: { email: window._wsLastEmail || safeLS.getItem(ADMIN_EMAIL_KEY) || '' },
         theme: { color:'#4f46e5' },
         handler: function(){ toast('✅ Auto-pay set up — activating…','ok'); _wsPollAutopay(companyId, 0, gen); },
-        modal: { ondismiss: function(){ toast('Auto-pay setup cancelled','info'); } }
+        modal: { ondismiss: function(){ toast('Auto-pay setup not completed. If your UPI app said "Autopay already exists", cancel the pending Sanjineer request in its Autopay list and try again.','info'); } }
       });
-      rzp.on('payment.failed', function(resp){ toast('Payment failed: ' + ((resp && resp.error && resp.error.description) || 'Try again'), 'err'); });
+      rzp.on('payment.failed', function(resp){
+        var er = (resp && resp.error) || {};
+        if (er.reason === 'request_timed_out' || /could not complete it in time|already exists/i.test(er.description || '')) {
+          toast('UPI approval was not completed in time. Open your UPI app → Autopay / Mandates, cancel any pending "Sanjineer" request, then try again — or use another UPI app or a card. Nothing was charged.', 'err');
+        } else {
+          toast('Payment failed: ' + (er.description || 'Try again'), 'err');
+        }
+      });
       rzp.open();
     } catch(e) { toast('⚠️ ' + e.message, 'err'); }
   });
