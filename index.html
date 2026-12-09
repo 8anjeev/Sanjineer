@@ -5678,7 +5678,7 @@ function _wsOpenPayment(plan, companyId) {
   var openIt = function() {
     var email = window._wsLastEmail || safeLS.getItem(ADMIN_EMAIL_KEY) || '';
     var options = {
-      key: 'rzp_live_SRrnyG5XusYMpE',
+      key: 'rzp_live_U9XKEclRWIMrDM',
       amount: p.amount, currency: 'INR',
       name: 'Sanjineer Cloud', description: p.desc,
       prefill: { name: window._wsPendingName || '', email: email },
@@ -6002,7 +6002,7 @@ function _wsUpgradeToPro() {
   var openIt = function() {
     var email = window._wsLastEmail || safeLS.getItem(ADMIN_EMAIL_KEY) || '';
     var options = {
-      key: 'rzp_live_SRrnyG5XusYMpE',
+      key: 'rzp_live_U9XKEclRWIMrDM',
       amount: p.amount, currency: 'INR',
       name: 'Sanjineer Cloud', description: 'Upgrade to Pro',
       prefill: { email: email },
@@ -6036,7 +6036,7 @@ function _wsUpgradeToEnterprise() {
   var openIt = function() {
     var email = window._wsLastEmail || safeLS.getItem(ADMIN_EMAIL_KEY) || '';
     var options = {
-      key: 'rzp_live_SRrnyG5XusYMpE',
+      key: 'rzp_live_U9XKEclRWIMrDM',
       amount: p.amount, currency: 'INR',
       name: 'Sanjineer Cloud', description: 'Upgrade to Enterprise',
       prefill: { email: email },
