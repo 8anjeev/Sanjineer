@@ -25139,6 +25139,7 @@ async function _wsRenderAutopay(companyId, plan){
   var row = {};
   try { var r = await _sb.from('subscriptions').select('autopay_status,autopay_plan,current_period_end,payment_status').eq('company_id', companyId).maybeSingle(); row = (r && r.data) || {}; } catch(e) { return; }
   var st = row.autopay_status || '';
+  var paidAhead = row.payment_status === 'paid' && row.current_period_end && (new Date(row.current_period_end).getTime() > Date.now() + 3*3600*1000);
   var card = 'display:block;width:100%;box-sizing:border-box;text-align:left;padding:10px 12px;margin:6px 0;border-radius:12px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.06);color:#fff;font-size:12px;cursor:pointer;';
   var sub = 'color:rgba(255,255,255,.6);font-size:11px;';
   var html = '';
@@ -25150,7 +25151,9 @@ async function _wsRenderAutopay(companyId, plan){
   } else if (plan === 'pro' || plan === 'enterprise') {
     var failed = (st === 'halted' || st === 'payment_pending');
     html = '<button style="'+card+'" onclick="_wsStartAutopay(\''+plan+'\')"><b>'+(failed ? '⚠️ Last auto-pay failed — set it up again' : '🔁 Turn on auto-pay')+'</b><br><span style="'+sub+'">'
-         + (plan==='enterprise' ? 'Enterprise ₹99' : 'Pro ₹30') + ' per month · renews automatically · cancel any time</span></button>';
+         + (plan==='enterprise' ? 'Enterprise ₹99' : 'Pro ₹30') + ' per month · renews automatically · cancel any time'
+         + (paidAhead ? '<br>Pay ₹1 one-time setup today · first monthly payment on ' + new Date(row.current_period_end).toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'}) : '')
+         + '</span></button>';
   } else {
     html = '<button style="'+card+'" onclick="_wsStartAutopay(\'pro\')"><b>⭐ Start Pro with auto-pay</b><br><span style="'+sub+'">₹30 per month · renews automatically · cancel any time</span></button>'
          + '<button style="'+card+'" onclick="_wsStartAutopay(\'enterprise\')"><b>🏢 Start Enterprise with auto-pay</b><br><span style="'+sub+'">₹99 per month · renews automatically · cancel any time</span></button>';
